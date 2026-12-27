@@ -1,0 +1,205 @@
+package app.glide;
+
+import android.app.Notification;
+import android.app.NotificationChannel;
+import android.app.NotificationManager;
+import android.app.PendingIntent;
+import android.app.Service;
+import android.content.Intent;
+import android.content.pm.ServiceInfo;
+import android.media.AudioAttributes;
+import android.media.AudioFormat;
+import android.media.AudioRecord;
+import android.media.AudioTrack;
+import android.media.MediaRecorder;
+import android.os.IBinder;
+import org.json.JSONObject;
+import org.vosk.Model;
+import org.vosk.Recognizer;
+import org.vosk.android.StorageService;
+
+/** Glide's own hearing: an offline wake word, then one spoken command. No system speech popup or beep. */
+public class VoiceService extends Service {
+    static volatile VoiceService instance;
+    private static final int RATE = 16000;
+    private volatile boolean running, listenNow;
+    private volatile Model model;
+    private Thread thread;
+
+    @Override public IBinder onBind(Intent intent) { return null; }
+
+    @Override
+    public int onStartCommand(Intent intent, int flags, int startId) {
+        NotificationManager nm = getSystemService(NotificationManager.class);
+        nm.createNotificationChannel(new NotificationChannel("glide", "Glide", NotificationManager.IMPORTANCE_LOW));
+        PendingIntent open = PendingIntent.getActivity(this, 0, new Intent(this, MainActivity.class),
+                PendingIntent.FLAG_IMMUTABLE);
+        Notification note = new Notification.Builder(this, "glide")
+                .setSmallIcon(R.drawable.plane).setContentTitle("Glide is on")
+                .setContentText("Tap to open").setContentIntent(open).build();
+        try {
+            startForeground(1, note, ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE);
+        } catch (Exception e) {
+            stopSelf();
+            return START_NOT_STICKY;
+        }
+        instance = this;
+        if (GlideService.instance != null) GlideService.instance.showBubble();
+        if (thread == null) {
+            running = true;
+            StorageService.unpack(this, "model-en-us", "model", m -> {
+                model = m;
+                if (!running) return;
+                thread = new Thread(this::hear);
+                thread.start();
+            }, e -> show("Voice model failed to load"));
+        }
+        return START_NOT_STICKY;
+    }
+
+    @Override
+    public void onDestroy() {
+        running = false;
+        instance = null;
+        if (GlideService.instance != null) GlideService.instance.hideBubble();
+        super.onDestroy();
+    }
+
+    void listen() {
+        if (model == null) show("Voice is still loading, try again");
+        listenNow = true;
+    }
+
+    private boolean handsFree() {
+        return getSharedPreferences("glide", MODE_PRIVATE).getBoolean("handsfree", false);
+    }
+
+    private void hear() {
+        short[] buffer = new short[1600];
+        AudioRecord mic = null;
+        Recognizer wake = null;
+        try {
+            wake = new Recognizer(model, RATE, "[\"glide\", \"hey glide\", \"jarvis\", \"hey jarvis\", \"[unk]\"]");
+            while (running) {
+                if (!listenNow && !handsFree()) {
+                    mic = close(mic);
+                    Thread.sleep(150);
+                    continue;
+                }
+                if (mic == null) mic = open();
+                if (!listenNow) {
+                    int n = mic.read(buffer, 0, buffer.length);
+                    if (n <= 0 || !wake.acceptWaveForm(buffer, n)) continue;
+                    String heard = new JSONObject(wake.getResult()).optString("text");
+                    if (!heard.contains("glide") && !heard.contains("jarvis")) continue;
+                }
+                listenNow = false;
+                command(mic);
+                wake.reset();
+                mic = close(mic);
+            }
+        } catch (InterruptedException e) {
+            // service is stopping
+        } catch (Exception e) {
+            show("Microphone error: " + e.getMessage());
+        } finally {
+            close(mic);
+            if (wake != null) wake.close();
+            thread = null;
+        }
+    }
+
+    private AudioRecord open() {
+        int min = AudioRecord.getMinBufferSize(RATE, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT);
+        AudioRecord mic = new AudioRecord(MediaRecorder.AudioSource.VOICE_RECOGNITION, RATE,
+                AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT, Math.max(min, RATE));
+        mic.startRecording();
+        return mic;
+    }
+
+    private AudioRecord close(AudioRecord mic) {
+        if (mic != null) mic.release();
+        return null;
+    }
+
+    private void command(AudioRecord mic) throws Exception {
+        GlideService glide = GlideService.instance;
+        if (glide == null) return;
+        glide.mode(Bubble.LISTENING);
+        glide.status("Listening...");
+        chime(660, 990);
+        // Throw away what was recorded while the chime played.
+        short[] buffer = new short[1600];
+        for (int i = 0; i < 3; i++) mic.read(buffer, 0, buffer.length);
+
+        short[] all = new short[RATE * 12];
+        int length = 0, quiet = 0;
+        double noise = 300;
+        boolean spoke = false;
+        String local = "";
+        try (Recognizer words = new Recognizer(model, RATE)) {
+            while (running && length + buffer.length <= all.length) {
+                int n = mic.read(buffer, 0, buffer.length);
+                if (n <= 0) break;
+                System.arraycopy(buffer, 0, all, length, n);
+                length += n;
+                if (words.acceptWaveForm(buffer, n)) {
+                    local += " " + new JSONObject(words.getResult()).optString("text");
+                }
+                double sum = 0;
+                for (int i = 0; i < n; i++) sum += (double) buffer[i] * buffer[i];
+                double level = Math.sqrt(sum / n);
+                if (level > Math.max(600, noise * 2.5)) {
+                    spoke = true;
+                    quiet = 0;
+                } else {
+                    quiet += n;
+                    noise = noise * 0.9 + level * 0.1;
+                }
+                if (spoke && quiet > RATE * 13 / 10) break;
+                if (!spoke && length > RATE * 5) break;
+            }
+            local += " " + new JSONObject(words.getFinalResult()).optString("text");
+        }
+        chime(990, 660);
+        glide.mode(Bubble.IDLE);
+        String key = getSharedPreferences("glide", MODE_PRIVATE).getString("key", "");
+        String said = local.trim();
+        if (spoke && Ai.groq(key)) {
+            glide.status("Understanding...");
+            try {
+                said = Ai.transcribe(key, all, length);
+            } catch (Exception e) {
+                show("Using offline hearing: " + e.getMessage());
+            }
+        }
+        if (!spoke || said.isEmpty()) show("I didn't hear a command");
+        else glide.run(said);
+    }
+
+    private void show(String s) {
+        if (GlideService.instance != null) GlideService.instance.flash(s);
+    }
+
+    private void chime(int first, int second) throws InterruptedException {
+        short[] tone = new short[RATE / 5];
+        for (int i = 0; i < tone.length; i++) {
+            int half = tone.length / 2;
+            double f = i < half ? first : second;
+            double fade = Math.sin(Math.PI * (i % half) / half);
+            tone[i] = (short) (Math.sin(2 * Math.PI * f * i / RATE) * fade * 9000);
+        }
+        AudioTrack t = new AudioTrack.Builder()
+                .setAudioAttributes(new AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_ASSISTANCE_SONIFICATION).build())
+                .setAudioFormat(new AudioFormat.Builder().setSampleRate(RATE)
+                        .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                        .setChannelMask(AudioFormat.CHANNEL_OUT_MONO).build())
+                .setTransferMode(AudioTrack.MODE_STATIC)
+                .setBufferSizeInBytes(tone.length * 2).build();
+        t.write(tone, 0, tone.length);
+        t.play();
+        Thread.sleep(220);
+        t.release();
+    }
+}

@@ -1,0 +1,3 @@
+<resources>
+    <string name="service_info">Lets Glide read the screen and tap, type and scroll for your tasks. While a task runs, on-screen text is sent to your AI provider (Google Gemini or Groq).</string>
+</resources>
