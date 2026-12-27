@@ -7,6 +7,8 @@ import android.content.pm.ResolveInfo;
 import android.graphics.Path;
 import android.graphics.PixelFormat;
 import android.graphics.Rect;
+import android.graphics.drawable.GradientDrawable;
+import android.view.View;
 import android.os.Bundle;
 import android.content.SharedPreferences;
 import android.hardware.camera2.CameraCharacteristics;
@@ -41,7 +43,7 @@ import java.util.regex.Pattern;
 
 public class GlideService extends AccessibilityService {
     static volatile GlideService instance;
-    private static final int MAX_STEPS = 12;
+    private static final int MAX_STEPS = 40;
     private static final Pattern RISKY = Pattern.compile(
             "\\b(send|delete|remove|pay|buy|order|purchase|transfer|post|publish|share|install|uninstall|call|confirm|submit|reset|erase)\\b",
             Pattern.CASE_INSENSITIVE);
@@ -78,6 +80,10 @@ public class GlideService extends AccessibilityService {
         ui.post(() -> {
             stop();
             List<Commands.Step> steps = Commands.parse(task);
+            if (steps != null && steps.get(0).verb.equals("cancel")) {
+                flash("Stopped");
+                return;
+            }
             String key = prefs().getString("key", "");
             showPanel();
             status.setText("\"" + task + "\"");
@@ -191,6 +197,24 @@ public class GlideService extends AccessibilityService {
             case "find":
                 find(step.arg);
                 return null;
+            case "highlight": {
+                AccessibilityNodeInfo n = waitFor(x -> lower(x).contains(step.arg), 2500);
+                if (n == null) return "I can't see " + step.arg;
+                highlight(n);
+                answer = "Here it is";
+                return null;
+            }
+            case "read_screen": {
+                List<AccessibilityNodeInfo> nodes = new ArrayList<>();
+                describe(nodes);
+                StringBuilder all = new StringBuilder();
+                for (AccessibilityNodeInfo n : nodes) {
+                    if (!n.isPassword() && !label(n).isEmpty()) all.append(label(n)).append(". ");
+                }
+                answer = all.length() == 0 ? "I can't read anything here" : all.toString();
+                speak(answer, true);
+                return null;
+            }
             case "tap": {
                 AccessibilityNodeInfo n = waitFor(x -> lower(x).equals(step.arg), 2500);
                 if (n == null) n = waitFor(x -> lower(x).contains(step.arg), 2500);
@@ -351,6 +375,27 @@ public class GlideService extends AccessibilityService {
         Thread.sleep(600);
         performGlobalAction(GLOBAL_ACTION_BACK);
         return problem;
+    }
+
+    /** Draws a box around something on screen for a few seconds. */
+    private void highlight(AccessibilityNodeInfo node) throws InterruptedException {
+        Rect r = new Rect();
+        node.getBoundsInScreen(r);
+        View box = new View(this);
+        GradientDrawable border = new GradientDrawable();
+        border.setStroke(Ui.dp(this, 4), Ui.RED);
+        border.setCornerRadius(Ui.dp(this, 8));
+        box.setBackground(border);
+        WindowManager.LayoutParams p = new WindowManager.LayoutParams(r.width(), r.height(), r.left, r.top,
+                WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE | WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
+                        | WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN, PixelFormat.TRANSLUCENT);
+        p.gravity = Gravity.TOP | Gravity.LEFT;
+        ui.post(() -> getSystemService(WindowManager.class).addView(box, p));
+        ui.postDelayed(() -> {
+            if (box.isAttachedToWindow()) getSystemService(WindowManager.class).removeView(box);
+        }, 4000);
+        point(r.centerX(), r.centerY());
     }
 
     private void find(String query) throws Exception {
@@ -584,7 +629,7 @@ public class GlideService extends AccessibilityService {
                 List<AccessibilityNodeInfo> nodes = new ArrayList<>();
                 String screen = describe(nodes);
                 say("Step " + step + ": thinking...");
-                JSONObject a = Ai.next(key, task, screen, apps(), history.toString());
+                JSONObject a = Ai.next(key, task, screen, apps(), history.substring(Math.max(0, history.length() - 1500)));
                 if (!active()) return;
                 String action = a.optString("action");
                 if (action.equals("done")) {
@@ -683,6 +728,21 @@ public class GlideService extends AccessibilityService {
             case "enter":
                 return node != null && node.performAction(
                         AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.getId());
+            case "long_press": {
+                if (node == null) return false;
+                Rect press = new Rect();
+                node.getBoundsInScreen(press);
+                point(press.centerX(), press.centerY());
+                return node.performAction(AccessibilityNodeInfo.ACTION_LONG_CLICK)
+                        || gesture(press.centerX(), press.centerY(), press.centerX(), press.centerY(), 700);
+            }
+            case "swipe_left":
+            case "swipe_right": {
+                int width = getResources().getDisplayMetrics().widthPixels;
+                int middle = getResources().getDisplayMetrics().heightPixels / 2;
+                boolean left = action.equals("swipe_left");
+                return gesture(width * (left ? 8 : 2) / 10, middle, width * (left ? 2 : 8) / 10, middle, 300);
+            }
             case "scroll_down":
             case "scroll_up":
                 int w = getResources().getDisplayMetrics().widthPixels;

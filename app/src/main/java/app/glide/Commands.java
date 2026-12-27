@@ -88,7 +88,11 @@ final class Commands {
         if (match(p, "(?:volume up|increase (?:the )?volume|turn up (?:the )?volume|turn (?:the )?volume up)") != null) return step("volume", "up");
         if (match(p, "(?:volume down|decrease (?:the )?volume|turn down (?:the )?volume|turn (?:the )?volume down)") != null) return step("volume", "down");
         if (match(p, "mute(?: (?:the )?(?:volume|phone|sound))?") != null) return step("volume", "mute");
-        if (match(p, "(?:pause|stop|resume)(?: (?:the )?(?:video|music|song))?|play (?:the )?(?:video|music|song)") != null) return step("media", "toggle");
+        if (match(p, "stop|cancel|never ?mind|stop (?:it|the task|that)") != null) return step("cancel", "");
+        if (match(p, "(?:read|what s on|what is on)(?: (?:the|my|this))? screen") != null) return step("read_screen", "");
+        if ((m = match(p, "(?:highlight|where is|show me where(?: is)?) (?:the )?(.+?)(?: is| button)?")) != null) return step("highlight", m.group(1));
+        if (match(p, "swipe (?:left|right)") != null) return step("swipe_" + p.substring(6), "");
+        if (match(p, "(?:pause|stop|resume)(?: (?:the )?(?:video|music|song))|pause|resume|play (?:the )?(?:video|music|song)") != null) return step("media", "toggle");
         if (match(p, "next (?:video|song|track)") != null) return step("media", "next");
         if (match(p, "previous (?:video|song|track)") != null) return step("media", "previous");
         if (match(p, "(?:close|exit|quit|leave)(?: (?:the|this))?(?: youtube)? video|(?:go )?back from (?:the |this )?(?:youtube )?video") != null) return step("close_video", "");
