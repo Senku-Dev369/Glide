@@ -59,7 +59,7 @@ public class MainActivity extends Activity {
         Ui.add(settings, Ui.button(this, "Save and test key", v -> testKey(), Ui.VIOLET), 8);
         toggle("Floating icon", "floating", true);
         toggle("Hands-free: \"Glide\" or \"Jarvis\"", "handsfree", false);
-        toggle("Voice replies", "speak", true);
+        Ui.add(settings, Ui.button(this, "Voice", v -> chooseVoice(), Ui.FIELD), 16);
         toggle("Type with my keyboard", "keyboard", true);
         toggle("Online hearing (Groq key)", "online_hearing", true);
         Ui.add(settings, Ui.button(this, "Accessibility settings",
@@ -83,6 +83,24 @@ public class MainActivity extends Activity {
         setContentView(scroll);
         greet();
         if (!prefs.contains("title")) askGender();
+    }
+
+    private void chooseVoice() {
+        String[] choices = new String[Voices.NAMES.length + 1];
+        System.arraycopy(Voices.NAMES, 0, choices, 0, Voices.NAMES.length);
+        choices[Voices.NAMES.length] = "Voice off";
+        int now = prefs.getBoolean("speak", true) ? prefs.getInt("voice", 0) : Voices.NAMES.length;
+        new AlertDialog.Builder(this)
+                .setTitle("Glide's voice")
+                .setSingleChoiceItems(choices, now, (d, which) -> {
+                    boolean on = which < Voices.NAMES.length;
+                    prefs.edit().putBoolean("speak", on).putInt("voice", on ? which : 0).apply();
+                    if (GlideService.instance == null) return;
+                    if (on) GlideService.instance.preview();
+                    else GlideService.instance.hush();
+                })
+                .setPositiveButton("Done", null)
+                .show();
     }
 
     private void askGender() {

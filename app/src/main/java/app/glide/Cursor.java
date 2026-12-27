@@ -1,12 +1,11 @@
 package app.glide;
 
-import android.animation.ValueAnimator;
 import android.content.Context;
 import android.graphics.*;
+import android.os.SystemClock;
 import android.view.Gravity;
 import android.view.View;
 import android.view.WindowManager;
-import android.view.animation.AccelerateDecelerateInterpolator;
 
 /** A visible mouse pointer. It never takes touches. */
 final class Cursor extends View {
@@ -16,6 +15,7 @@ final class Cursor extends View {
     private final int size;
     private float x, y;
     private boolean pressed;
+    private int moves;
 
     Cursor(Context c) {
         super(c);
@@ -32,6 +32,7 @@ final class Cursor extends View {
         x = c.getResources().getDisplayMetrics().widthPixels / 2f;
         y = c.getResources().getDisplayMetrics().heightPixels / 2f;
         position();
+        place.windowAnimations = 0;
         windows.addView(this, place);
     }
 
@@ -41,24 +42,34 @@ final class Cursor extends View {
         place.y = (int) y - size / 2;
     }
 
+    /** Time a hand would need: longer for longer distances. */
+    long travelTime(float toX, float toY) {
+        return (long) Math.min(900, 250 + Math.hypot(toX - x, toY - y) * 0.45);
+    }
+
+    /** Moves along a curve, frame by frame, so it works even with system animations off. */
     void moveTo(float toX, float toY, long ms) {
         float fromX = x, fromY = y;
-        // A slight curve, like a hand moving a mouse.
-        float bend = (float) (Math.random() - 0.5) * 0.35f;
+        float bend = (float) (Math.random() - 0.5) * 0.45f;
         float midX = (fromX + toX) / 2 - (toY - fromY) * bend;
         float midY = (fromY + toY) / 2 + (toX - fromX) * bend;
-        ValueAnimator a = ValueAnimator.ofFloat(0, 1).setDuration(ms);
-        a.setInterpolator(new AccelerateDecelerateInterpolator());
-        a.addUpdateListener(v -> {
-            if (!isAttachedToWindow()) return;
-            float f = (float) v.getAnimatedValue();
-            float g = 1 - f;
-            x = g * g * fromX + 2 * g * f * midX + f * f * toX;
-            y = g * g * fromY + 2 * g * f * midY + f * f * toY;
-            position();
-            windows.updateViewLayout(this, place);
+        long start = SystemClock.uptimeMillis();
+        int move = ++moves;
+        post(new Runnable() {
+            @Override
+            public void run() {
+                if (move != moves || !isAttachedToWindow()) return;
+                float t = Math.min(1f, (SystemClock.uptimeMillis() - start) / (float) ms);
+                // Fast in the middle, gentle at both ends.
+                float f = t * t * t * (t * (t * 6 - 15) + 10);
+                float g = 1 - f;
+                x = g * g * fromX + 2 * g * f * midX + f * f * toX;
+                y = g * g * fromY + 2 * g * f * midY + f * f * toY;
+                position();
+                windows.updateViewLayout(Cursor.this, place);
+                if (t < 1) postDelayed(this, 16);
+            }
         });
-        a.start();
     }
 
     void press(boolean down) {

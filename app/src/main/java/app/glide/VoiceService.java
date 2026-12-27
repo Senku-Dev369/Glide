@@ -159,7 +159,7 @@ public class VoiceService extends Service {
 
     private AudioRecord open() {
         int min = AudioRecord.getMinBufferSize(RATE, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT);
-        AudioRecord mic = new AudioRecord(MediaRecorder.AudioSource.VOICE_RECOGNITION, RATE,
+        AudioRecord mic = new AudioRecord(MediaRecorder.AudioSource.MIC, RATE,
                 AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT, Math.max(min, RATE * 4));
         if (NoiseSuppressor.isAvailable()) NoiseSuppressor.create(mic.getAudioSessionId());
         if (AutomaticGainControl.isAvailable()) AutomaticGainControl.create(mic.getAudioSessionId());
@@ -183,35 +183,39 @@ public class VoiceService extends Service {
         short[] buffer = new short[1600];
         short[] all = new short[RATE * 12];
         int length = 0, quiet = 0, peak = 1;
-        double noise = 120;
+        double noise = Double.MAX_VALUE;
         boolean spoke = false;
-        String local = "";
+        String local = "", heard = "";
         try (Recognizer words = new Recognizer(model, RATE)) {
             while (running && length + buffer.length <= all.length) {
                 int n = mic.read(buffer, 0, buffer.length);
                 if (n <= 0) break;
                 System.arraycopy(buffer, 0, all, length, n);
                 length += n;
+                boolean changed = false;
                 if (words.acceptWaveForm(buffer, n)) {
                     local += " " + new JSONObject(words.getResult()).optString("text");
+                    heard = "";
+                } else {
+                    String partial = new JSONObject(words.getPartialResult()).optString("partial");
+                    changed = !partial.equals(heard);
+                    heard = partial;
                 }
                 double sum = 0;
-                for (int i = 0; i < n; i++) {
-                    sum += (double) buffer[i] * buffer[i];
-                    peak = Math.max(peak, Math.abs((int) buffer[i]));
-                }
+                for (int i = 0; i < n; i++) sum += (double) buffer[i] * buffer[i];
                 double level = Math.sqrt(sum / n);
-                // The first moment holds our own chime, so it doesn't count as speech.
+                // The first moment holds our own chime, so it doesn't count.
                 if (length <= RATE * 4 / 10) continue;
-                if (level > Math.max(220, noise * 2.2)) {
+                for (int i = 0; i < n; i++) peak = Math.max(peak, Math.abs((int) buffer[i]));
+                // The quietest moment so far is the room noise.
+                noise = Math.min(noise, Math.max(level, 20));
+                // Speech is either louder than the room, or words the recognizer picks up.
+                if (changed || level > Math.max(90, noise * 2.5)) {
                     spoke = true;
                     quiet = 0;
-                } else {
-                    quiet += n;
-                    noise = noise * 0.9 + level * 0.1;
-                }
-                if (spoke && quiet > RATE * 11 / 10) break;
-                if (!spoke && length > RATE * 6) break;
+                } else quiet += n;
+                if (spoke && quiet > RATE * 14 / 10) break;
+                if (!spoke && length > RATE * 8) break;
             }
             local += " " + new JSONObject(words.getFinalResult()).optString("text");
         }
@@ -220,11 +224,16 @@ public class VoiceService extends Service {
         SharedPreferences prefs = getSharedPreferences("glide", MODE_PRIVATE);
         String key = prefs.getString("key", "");
         String said = local.trim();
-        spoke |= !said.isEmpty();
+        if (peak < 40) {
+            show("The microphone is silent. Turn on Mic access, then open Glide and tap Speak.");
+            return;
+        }
+        // Online hearing can pick up speech too quiet to detect here.
+        spoke |= !said.isEmpty() || peak > 700;
         if (spoke && Ai.groq(key) && prefs.getBoolean("online_hearing", true)) {
             glide.status("Understanding...");
             // Make quiet speech louder before sending it.
-            float gain = Math.min(8f, 28000f / peak);
+            float gain = Math.min(20f, 28000f / peak);
             for (int i = 0; i < length; i++) all[i] = (short) Math.max(-32768, Math.min(32767, all[i] * gain));
             try {
                 said = Ai.transcribe(key, all, length, "Phone commands like: open YouTube and search Minecraft.");

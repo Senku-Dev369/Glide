@@ -60,7 +60,7 @@ public class GlideService extends AccessibilityService {
 
     @Override protected void onServiceConnected() {
         instance = this;
-        tts = new TextToSpeech(this, code -> { });
+        tts = new TextToSpeech(this, code -> applyVoice());
         if (VoiceService.instance != null) showBubble();
     }
     @Override public void onAccessibilityEvent(AccessibilityEvent event) { }
@@ -234,19 +234,63 @@ public class GlideService extends AccessibilityService {
         int i = Commands.bestMatch(name, names);
         if (i < 0) return false;
         String pack = apps.get(i).activityInfo.packageName;
+        String title = names.get(i).toLowerCase(Locale.ROOT);
+        if (!fresh && inFront(pack)) return true;
+
+        // Like a person: go home, find the icon, click it.
+        performGlobalAction(GLOBAL_ACTION_HOME);
+        Thread.sleep(900);
+        Match icon = n -> lower(n).equals(title);
+        AccessibilityNodeInfo found = waitFor(icon, 800);
+        if (found == null) {
+            swipeUp();
+            found = waitFor(icon, 1200);
+        }
+        if (found != null && tap(found) && waitForApp(pack, 5000)) return true;
+
+        // Icon not found or click ignored: ask Android to open it.
         Intent intent = getPackageManager().getLaunchIntentForPackage(pack);
         if (intent == null) return false;
         intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-        // Start on the app's first screen when a search follows.
         if (fresh) intent.addFlags(Intent.FLAG_ACTIVITY_CLEAR_TASK);
         startActivity(intent);
-        for (int wait = 0; wait < 30; wait++) {
+        return waitForApp(pack, 8000);
+    }
+
+    private boolean inFront(String pack) {
+        AccessibilityNodeInfo root = getRootInActiveWindow();
+        return root != null && pack.contentEquals(root.getPackageName());
+    }
+
+    /** True only once the app is really on screen and has finished loading. */
+    private boolean waitForApp(String pack, long ms) throws InterruptedException {
+        long end = System.currentTimeMillis() + ms;
+        while (!inFront(pack)) {
+            if (System.currentTimeMillis() > end || !active()) return false;
             Thread.sleep(200);
-            AccessibilityNodeInfo root = getRootInActiveWindow();
-            if (root != null && pack.contentEquals(root.getPackageName())) break;
         }
-        Thread.sleep(800);
-        return true;
+        Thread.sleep(1500);
+        return inFront(pack);
+    }
+
+    private void swipeUp() throws InterruptedException {
+        int w = getResources().getDisplayMetrics().widthPixels;
+        int h = getResources().getDisplayMetrics().heightPixels;
+        swipe(w / 2, h * 8 / 10, w / 2, h * 3 / 10);
+    }
+
+    /** The cursor drags while the finger swipes. */
+    private boolean swipe(int x1, int y1, int x2, int y2) throws InterruptedException {
+        Cursor c = cursor;
+        point(x1, y1, false);
+        if (c != null) ui.post(() -> {
+            c.press(true);
+            c.moveTo(x2, y2, 350);
+        });
+        boolean done = gesture(x1, y1, x2, y2, 350);
+        Thread.sleep(600);
+        if (c != null) ui.post(() -> c.press(false));
+        return done;
     }
 
     private boolean search(String query) throws InterruptedException {
@@ -434,10 +478,22 @@ public class GlideService extends AccessibilityService {
         TextToSpeech voice = tts;
         if (voice == null || !prefs().getBoolean("speak", true)) return;
         String id = "g" + System.nanoTime();
+        applyVoice();
         voice.speak(text.length() > 3500 ? text.substring(0, 3500) : text, TextToSpeech.QUEUE_FLUSH, null, id);
         if (!wait) return;
         Thread.sleep(600);
         while (voice.isSpeaking() && active()) Thread.sleep(200);
+    }
+
+    private void applyVoice() {
+        if (tts != null) Voices.apply(tts, prefs().getInt("voice", 0));
+    }
+
+    /** Says a sample of the chosen voice. */
+    void preview() {
+        if (tts == null) return;
+        applyVoice();
+        tts.speak("Hello, I am Glide. How can I help?", TextToSpeech.QUEUE_FLUSH, null, "preview");
     }
 
     void hush() {
@@ -518,12 +574,19 @@ public class GlideService extends AccessibilityService {
     }
 
     private void point(int x, int y) throws InterruptedException {
+        point(x, y, true);
+    }
+
+    private void point(int x, int y, boolean click) throws InterruptedException {
         Cursor c = cursor;
         if (c == null) return;
-        ui.post(() -> c.moveTo(x, y, 450));
-        Thread.sleep(500);
+        long ms = c.travelTime(x, y);
+        ui.post(() -> c.moveTo(x, y, ms));
+        // A short pause before clicking, as a person does.
+        Thread.sleep(ms + 180);
+        if (!click) return;
         ui.post(() -> c.press(true));
-        Thread.sleep(160);
+        Thread.sleep(180);
         ui.post(() -> c.press(false));
     }
 
@@ -748,20 +811,7 @@ public class GlideService extends AccessibilityService {
                 int w = getResources().getDisplayMetrics().widthPixels;
                 int h = getResources().getDisplayMetrics().heightPixels;
                 boolean down = action.equals("scroll_down");
-                int from = h * (down ? 7 : 3) / 10, to = h * (down ? 3 : 7) / 10;
-                Cursor c = cursor;
-                if (c != null) {
-                    ui.post(() -> c.moveTo(w / 2f, from, 300));
-                    Thread.sleep(350);
-                    ui.post(() -> {
-                        c.press(true);
-                        c.moveTo(w / 2f, to, 400);
-                    });
-                }
-                boolean swiped = gesture(w / 2, from, w / 2, to, 400);
-                Thread.sleep(450);
-                if (c != null) ui.post(() -> c.press(false));
-                return swiped;
+                return swipe(w / 2, h * (down ? 7 : 3) / 10, w / 2, h * (down ? 3 : 7) / 10);
             case "back":
                 return performGlobalAction(GLOBAL_ACTION_BACK);
             case "home":
