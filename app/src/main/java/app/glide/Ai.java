@@ -9,6 +9,7 @@ import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
+import java.net.URLEncoder;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
@@ -58,6 +59,65 @@ final class Ai {
             reply = parts.getJSONObject(parts.length() - 1).getString("text");
         }
         return new JSONObject(reply);
+    }
+
+    /** A short, spoken-friendly answer from the web; Wikipedia if there is no key or search fails. */
+    static String search(String key, String query) throws Exception {
+        String ask = "Search the web and give the most useful, current facts about: " + query
+                + ". Reply in plain text, under 90 words, no markdown, links or citation marks.";
+        if (!key.isEmpty()) {
+            try {
+                String text;
+                if (groq(key)) {
+                    JSONObject body = new JSONObject()
+                            .put("model", "openai/gpt-oss-20b")
+                            .put("reasoning_effort", "low")
+                            .put("tool_choice", "required")
+                            .put("tools", new JSONArray().put(new JSONObject().put("type", "browser_search")))
+                            .put("messages", new JSONArray()
+                                    .put(new JSONObject().put("role", "user").put("content", ask)));
+                    text = new JSONObject(post("https://api.groq.com/openai/v1/chat/completions",
+                            "Authorization", "Bearer " + key, "application/json",
+                            body.toString().getBytes(StandardCharsets.UTF_8)))
+                            .getJSONArray("choices").getJSONObject(0).getJSONObject("message").getString("content");
+                } else {
+                    JSONObject body = new JSONObject()
+                            .put("contents", new JSONArray().put(content(ask).put("role", "user")))
+                            .put("tools", new JSONArray().put(new JSONObject().put("google_search", new JSONObject())));
+                    JSONArray parts = new JSONObject(post(
+                            "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent",
+                            "x-goog-api-key", key, "application/json",
+                            body.toString().getBytes(StandardCharsets.UTF_8)))
+                            .getJSONArray("candidates").getJSONObject(0).getJSONObject("content").getJSONArray("parts");
+                    StringBuilder all = new StringBuilder();
+                    for (int i = 0; i < parts.length(); i++) all.append(parts.getJSONObject(i).optString("text"));
+                    text = all.toString();
+                }
+                text = text.replaceAll("\u3010[^\u3011]*\u3011", "").replace("*", "").trim();
+                if (!text.isEmpty()) return text;
+            } catch (IOException | JSONException e) {
+                // fall through to Wikipedia
+            }
+        }
+        return wikipedia(query);
+    }
+
+    private static String wikipedia(String query) throws IOException, JSONException {
+        HttpURLConnection c = (HttpURLConnection) new URL(
+                "https://en.wikipedia.org/w/api.php?action=query&format=json&generator=search&gsrlimit=1"
+                        + "&prop=extracts&exintro=1&explaintext=1&exsentences=4&gsrsearch="
+                        + URLEncoder.encode(query, "UTF-8")).openConnection();
+        c.setConnectTimeout(15000);
+        c.setReadTimeout(20000);
+        c.setRequestProperty("User-Agent", "Glide/2.0 (personal voice assistant)");
+        String reply;
+        try (InputStream in = c.getInputStream()) {
+            reply = new String(in.readAllBytes(), StandardCharsets.UTF_8);
+        }
+        JSONObject found = new JSONObject(reply).optJSONObject("query");
+        if (found == null) return "I found nothing about " + query;
+        JSONObject pages = found.getJSONObject("pages");
+        return "From Wikipedia: " + pages.getJSONObject(pages.keys().next()).optString("extract");
     }
 
     /** Groq Whisper speech to text for 16 kHz mono audio. */

@@ -26,6 +26,7 @@ public class VoiceService extends Service {
     static volatile VoiceService instance;
     private static final int RATE = 16000;
     private volatile boolean running, listenNow;
+    volatile boolean asking;
     private volatile Model model;
     private Thread thread;
 
@@ -102,12 +103,17 @@ public class VoiceService extends Service {
         try {
             wake = new Recognizer(model, RATE, "[\"glide\", \"hey glide\", \"jarvis\", \"hey jarvis\", \"[unk]\"]");
             while (running) {
-                if (!listenNow && !handsFree()) {
+                if (!listenNow && !asking && !handsFree()) {
                     mic = close(mic);
                     Thread.sleep(150);
                     continue;
                 }
                 if (mic == null) mic = open();
+                if (asking) {
+                    yesOrNo(mic);
+                    wake.reset();
+                    continue;
+                }
                 if (!listenNow) {
                     int n = mic.read(buffer, 0, buffer.length);
                     if (n <= 0) continue;
@@ -132,6 +138,25 @@ public class VoiceService extends Service {
         }
     }
 
+    private void yesOrNo(AudioRecord mic) throws Exception {
+        short[] buffer = new short[1600];
+        try (Recognizer words = new Recognizer(model, RATE,
+                "[\"yes\", \"yeah\", \"yes read it\", \"sure\", \"read it\", \"send it\", \"no\", \"nope\", \"cancel\", \"stop\", \"[unk]\"]")) {
+            while (running && asking) {
+                int n = mic.read(buffer, 0, buffer.length);
+                if (n <= 0 || !words.acceptWaveForm(buffer, n)) continue;
+                String heard = new JSONObject(words.getResult()).optString("text");
+                boolean no = heard.contains("no") || heard.contains("cancel") || heard.contains("stop");
+                boolean yes = heard.contains("yes") || heard.contains("yeah") || heard.contains("sure")
+                        || heard.contains("read") || heard.contains("send");
+                if ((yes || no) && GlideService.instance != null) {
+                    asking = false;
+                    GlideService.instance.answers.offer(!no);
+                }
+            }
+        }
+    }
+
     private AudioRecord open() {
         int min = AudioRecord.getMinBufferSize(RATE, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT);
         AudioRecord mic = new AudioRecord(MediaRecorder.AudioSource.VOICE_RECOGNITION, RATE,
@@ -150,6 +175,7 @@ public class VoiceService extends Service {
     private void command(AudioRecord mic) throws Exception {
         GlideService glide = GlideService.instance;
         if (glide == null) return;
+        glide.hush();
         glide.mode(Bubble.LISTENING);
         glide.status("Listening...");
         chime(660, 990);

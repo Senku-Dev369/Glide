@@ -8,6 +8,16 @@ import android.graphics.Path;
 import android.graphics.PixelFormat;
 import android.graphics.Rect;
 import android.os.Bundle;
+import android.content.SharedPreferences;
+import android.hardware.camera2.CameraCharacteristics;
+import android.hardware.camera2.CameraManager;
+import android.media.AudioManager;
+import android.os.BatteryManager;
+import android.speech.tts.TextToSpeech;
+import android.text.format.DateFormat;
+import android.text.method.ScrollingMovementMethod;
+import android.view.KeyEvent;
+import android.view.accessibility.AccessibilityWindowInfo;
 import android.os.Handler;
 import android.os.Looper;
 import android.view.Gravity;
@@ -19,11 +29,14 @@ import android.widget.LinearLayout;
 import android.widget.TextView;
 import org.json.JSONObject;
 import java.util.ArrayList;
+import java.util.Date;
+import java.util.HashMap;
+import java.util.Map;
+import java.util.concurrent.LinkedBlockingQueue;
 import java.util.List;
 import java.util.Locale;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.regex.Pattern;
 
 public class GlideService extends AccessibilityService {
@@ -37,11 +50,15 @@ public class GlideService extends AccessibilityService {
     private volatile Thread worker;
     private LinearLayout panel;
     private Bubble bubble;
+    private TextToSpeech tts;
+    private volatile String answer;
+    final LinkedBlockingQueue<Boolean> answers = new LinkedBlockingQueue<>();
     private volatile Cursor cursor;
     private TextView status;
 
     @Override protected void onServiceConnected() {
         instance = this;
+        tts = new TextToSpeech(this, code -> { });
         if (VoiceService.instance != null) showBubble();
     }
     @Override public void onAccessibilityEvent(AccessibilityEvent event) { }
@@ -51,6 +68,8 @@ public class GlideService extends AccessibilityService {
     public boolean onUnbind(Intent intent) {
         stop();
         hideBubble();
+        if (tts != null) tts.shutdown();
+        tts = null;
         instance = null;
         return false;
     }
@@ -59,7 +78,7 @@ public class GlideService extends AccessibilityService {
         ui.post(() -> {
             stop();
             List<Commands.Step> steps = Commands.parse(task);
-            String key = getSharedPreferences("glide", MODE_PRIVATE).getString("key", "");
+            String key = prefs().getString("key", "");
             showPanel();
             status.setText("\"" + task + "\"");
             mode(Bubble.WORKING);
@@ -81,12 +100,14 @@ public class GlideService extends AccessibilityService {
                 Commands.Step step = steps.get(i);
                 String next = i + 1 < steps.size() ? steps.get(i + 1).verb : "";
                 say(step.verb.replace('_', ' ') + " " + step.arg);
-                String problem = perform(step, next.equals("search") || next.equals("play"));
+                answer = null;
+                String problem = perform(step, next.equals("search") || next.equals("play") || next.equals("message"));
                 if (problem != null) {
                     result = problem;
                     break;
                 }
-                Thread.sleep(500);
+                if (answer != null) result = answer;
+                Thread.sleep(400);
             }
         } catch (InterruptedException e) {
             return;
@@ -97,7 +118,7 @@ public class GlideService extends AccessibilityService {
     }
 
     /** Returns null on success, or what went wrong. */
-    private String perform(Commands.Step step, boolean fresh) throws InterruptedException {
+    private String perform(Commands.Step step, boolean fresh) throws Exception {
         switch (step.verb) {
             case "open":
                 return open(step.arg, fresh) ? null : "I couldn't find the app " + step.arg;
@@ -115,6 +136,61 @@ public class GlideService extends AccessibilityService {
             }
             case "submit":
                 return submit("") ? null : "Nothing to search";
+            case "torch":
+                return torch(step.arg.equals("on")) ? null : "I couldn't use the flashlight";
+            case "toggle":
+                return toggle(step.arg, step.extra.equals("on"));
+            case "volume": {
+                AudioManager audio = getSystemService(AudioManager.class);
+                if (step.arg.equals("mute")) {
+                    audio.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_MUTE, AudioManager.FLAG_SHOW_UI);
+                } else {
+                    for (int i = 0; i < 3; i++) {
+                        audio.adjustStreamVolume(AudioManager.STREAM_MUSIC, step.arg.equals("up")
+                                ? AudioManager.ADJUST_RAISE : AudioManager.ADJUST_LOWER, AudioManager.FLAG_SHOW_UI);
+                    }
+                }
+                return null;
+            }
+            case "media": {
+                int code = step.arg.equals("next") ? KeyEvent.KEYCODE_MEDIA_NEXT
+                        : step.arg.equals("previous") ? KeyEvent.KEYCODE_MEDIA_PREVIOUS
+                        : KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE;
+                AudioManager audio = getSystemService(AudioManager.class);
+                audio.dispatchMediaKeyEvent(new KeyEvent(KeyEvent.ACTION_DOWN, code));
+                audio.dispatchMediaKeyEvent(new KeyEvent(KeyEvent.ACTION_UP, code));
+                return null;
+            }
+            case "close_video": {
+                performGlobalAction(GLOBAL_ACTION_BACK);
+                Thread.sleep(900);
+                AccessibilityNodeInfo close = waitFor(n -> lower(n).contains("close miniplayer")
+                        || lower(n).equals("close"), 1200);
+                if (close != null) tap(close);
+                return null;
+            }
+            case "screenshot":
+                removeForShot();
+                Thread.sleep(400);
+                return performGlobalAction(GLOBAL_ACTION_TAKE_SCREENSHOT) ? null : "Couldn't take a screenshot";
+            case "notifications":
+                return performGlobalAction(GLOBAL_ACTION_NOTIFICATIONS) ? null : "Couldn't open notifications";
+            case "recents":
+                return performGlobalAction(GLOBAL_ACTION_RECENTS) ? null : "Couldn't show recent apps";
+            case "lock":
+                return performGlobalAction(GLOBAL_ACTION_LOCK_SCREEN) ? null : "Couldn't lock the phone";
+            case "time":
+                answer = "It is " + DateFormat.getTimeFormat(this).format(new Date());
+                return null;
+            case "battery":
+                answer = "Battery is at " + getSystemService(BatteryManager.class)
+                        .getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY) + " percent";
+                return null;
+            case "message":
+                return message(step.arg, step.extra);
+            case "find":
+                find(step.arg);
+                return null;
             case "tap": {
                 AccessibilityNodeInfo n = waitFor(x -> lower(x).equals(step.arg), 2500);
                 if (n == null) n = waitFor(x -> lower(x).contains(step.arg), 2500);
@@ -165,12 +241,186 @@ public class GlideService extends AccessibilityService {
     private boolean type(AccessibilityNodeInfo field, String text) throws InterruptedException {
         if (field.isPassword()) return false;
         tap(field);
-        Thread.sleep(400);
+        Thread.sleep(600);
         field.refresh();
         field.performAction(AccessibilityNodeInfo.ACTION_FOCUS);
+        setText(field, "");
+        if (prefs().getBoolean("keyboard", true) && text.length() <= 80 && typeKeys(text)) {
+            Thread.sleep(300);
+            field.refresh();
+            CharSequence now = field.getText();
+            // Fix anything the keyboard autocorrected.
+            if (now != null && now.toString().trim().equalsIgnoreCase(text)) return true;
+        }
+        return setText(field, text);
+    }
+
+    private boolean setText(AccessibilityNodeInfo field, String text) {
         Bundle b = new Bundle();
         b.putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text);
         return field.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, b);
+    }
+
+    /** Presses the keys of the on-screen keyboard one by one. False if a key can't be found. */
+    private boolean typeKeys(String text) throws InterruptedException {
+        Map<String, Rect> keys = new HashMap<>();
+        for (AccessibilityWindowInfo window : getWindows()) {
+            if (window.getType() == AccessibilityWindowInfo.TYPE_INPUT_METHOD) keys(window.getRoot(), keys, 0);
+        }
+        String lower = text.toLowerCase(Locale.ROOT);
+        for (int i = 0; i < lower.length(); i++) {
+            if (!keys.containsKey(String.valueOf(lower.charAt(i)))) return false;
+        }
+        for (int i = 0; i < lower.length() && active(); i++) {
+            Rect r = keys.get(String.valueOf(lower.charAt(i)));
+            Cursor c = cursor;
+            if (c != null) ui.post(() -> c.moveTo(r.centerX(), r.centerY(), 110));
+            Thread.sleep(130);
+            if (c != null) ui.post(() -> c.press(true));
+            gesture(r.centerX(), r.centerY(), r.centerX(), r.centerY(), 40);
+            Thread.sleep(90);
+            if (c != null) ui.post(() -> c.press(false));
+        }
+        return true;
+    }
+
+    private void keys(AccessibilityNodeInfo n, Map<String, Rect> out, int depth) {
+        if (n == null || depth > 30) return;
+        String name = lower(n);
+        if (name.length() == 1 || name.equals("space")) {
+            Rect r = new Rect();
+            n.getBoundsInScreen(r);
+            out.put(name.equals("space") || name.isEmpty() ? " " : name, r);
+        }
+        for (int i = 0; i < n.getChildCount(); i++) keys(n.getChild(i), out, depth + 1);
+    }
+
+    private String message(String name, String text) throws InterruptedException {
+        AccessibilityNodeInfo box = waitFor(AccessibilityNodeInfo::isEditable, 800);
+        if (box == null) {
+            AccessibilityNodeInfo button = waitFor(n -> lower(n).contains("search"), 3000);
+            if (button != null) tap(button);
+            box = waitFor(AccessibilityNodeInfo::isEditable, 2500);
+        }
+        if (box == null || !type(box, name)) return "I couldn't find the search box";
+        Thread.sleep(1500);
+        AccessibilityNodeInfo person = waitFor(n -> !n.isEditable() && lower(n).contains(name), 3000);
+        if (person == null || !tap(person)) return "I couldn't find " + name;
+        Thread.sleep(1500);
+        AccessibilityNodeInfo field = waitFor(AccessibilityNodeInfo::isEditable, 3000);
+        if (field == null || !type(field, text)) return "I couldn't find the message box";
+        Thread.sleep(600);
+        if (!approve("Send \"" + text + "\" to " + name + "?")) return "Not sent";
+        AccessibilityNodeInfo send = waitFor(n -> lower(n).equals("send"), 2000);
+        if (send == null) send = waitFor(n -> lower(n).startsWith("send"), 1000);
+        return send != null && tap(send) ? null : "Typed it, but I can't find Send";
+    }
+
+    private boolean torch(boolean on) {
+        CameraManager camera = getSystemService(CameraManager.class);
+        try {
+            for (String id : camera.getCameraIdList()) {
+                if (Boolean.TRUE.equals(camera.getCameraCharacteristics(id)
+                        .get(CameraCharacteristics.FLASH_INFO_AVAILABLE))) {
+                    camera.setTorchMode(id, on);
+                    return true;
+                }
+            }
+        } catch (Exception e) {
+            return false;
+        }
+        return false;
+    }
+
+    private String toggle(String name, boolean on) throws InterruptedException {
+        String want = Commands.squash(name.replace("aeroplane", "airplane").replace("dark mode", "dark theme"));
+        performGlobalAction(GLOBAL_ACTION_QUICK_SETTINGS);
+        Thread.sleep(900);
+        Match tile = n -> Commands.squash(label(n)).contains(want);
+        AccessibilityNodeInfo found = waitFor(tile, 1200);
+        if (found == null) {
+            int w = getResources().getDisplayMetrics().widthPixels;
+            int h = getResources().getDisplayMetrics().heightPixels;
+            gesture(w * 8 / 10, h / 2, w * 2 / 10, h / 2, 250);
+            Thread.sleep(700);
+            found = waitFor(tile, 1200);
+        }
+        String problem = null;
+        if (found == null) problem = "I can't find the " + name + " button";
+        else if (!(found.isCheckable() && found.isChecked() == on) && !tap(found)) problem = "Couldn't press " + name;
+        Thread.sleep(600);
+        performGlobalAction(GLOBAL_ACTION_BACK);
+        return problem;
+    }
+
+    private void find(String query) throws Exception {
+        say("Searching the web for " + query + "...");
+        String found = Ai.search(prefs().getString("key", ""), query);
+        CountDownLatch shown = new CountDownLatch(1);
+        ui.post(() -> {
+            removeCursor();
+            if (status != null) {
+                status.setText(found);
+                status.setMaxLines(12);
+                status.setMovementMethod(new ScrollingMovementMethod());
+            }
+            shown.countDown();
+        });
+        shown.await();
+        if (ask("Should I read it" + title() + "?", found)) {
+            speak(found, true);
+            answer = "Finished reading";
+        } else {
+            answer = found;
+        }
+    }
+
+    private String title() {
+        String t = prefs().getString("title", "");
+        return t.isEmpty() ? "" : ", " + t;
+    }
+
+    private SharedPreferences prefs() {
+        return getSharedPreferences("glide", MODE_PRIVATE);
+    }
+
+    /** Speaks aloud; with wait set, returns when it has finished. */
+    private void speak(String text, boolean wait) throws InterruptedException {
+        TextToSpeech voice = tts;
+        if (voice == null || !prefs().getBoolean("speak", true)) return;
+        String id = "g" + System.nanoTime();
+        voice.speak(text.length() > 3500 ? text.substring(0, 3500) : text, TextToSpeech.QUEUE_FLUSH, null, id);
+        if (!wait) return;
+        Thread.sleep(600);
+        while (voice.isSpeaking() && active()) Thread.sleep(200);
+    }
+
+    void hush() {
+        if (tts != null) tts.stop();
+    }
+
+    /** Asks a yes or no question, answered by voice or by button. */
+    private boolean ask(String question, String detail) throws InterruptedException {
+        answers.clear();
+        List<Button> buttons = new ArrayList<>();
+        ui.post(() -> {
+            if (panel == null) return;
+            if (detail.isEmpty()) status.setText(question);
+            else status.setText(detail + "\n\n" + question);
+            for (boolean yes : new boolean[] {true, false}) {
+                Button b = button(yes ? "Yes" : "No", () -> answers.offer(yes), yes ? Ui.VIOLET : Ui.FIELD);
+                buttons.add(b);
+                Ui.add(panel, b, 8);
+            }
+        });
+        speak(question, true);
+        if (VoiceService.instance != null) VoiceService.instance.asking = true;
+        Boolean yes = answers.poll(30, TimeUnit.SECONDS);
+        if (VoiceService.instance != null) VoiceService.instance.asking = false;
+        ui.post(() -> {
+            for (Button b : buttons) if (panel != null) panel.removeView(b);
+        });
+        return yes != null && yes;
     }
 
     private boolean submit(String query) throws InterruptedException {
@@ -240,7 +490,18 @@ public class GlideService extends AccessibilityService {
             removeCursor();
             mode(Bubble.IDLE);
             flash(message);
+            if (message.length() < 160 && !message.equals("Finished reading")) {
+                try {
+                    speak(message + title(), false);
+                } catch (InterruptedException ignored) {
+                    // not waiting, so this can't happen
+                }
+            }
         });
+    }
+
+    private void removeForShot() {
+        ui.post(this::hidePanel);
     }
 
     private void removeCursor() {
@@ -250,7 +511,7 @@ public class GlideService extends AccessibilityService {
 
     void showBubble() {
         ui.post(() -> {
-            if (bubble != null || !getSharedPreferences("glide", MODE_PRIVATE).getBoolean("floating", true)) return;
+            if (bubble != null || !prefs().getBoolean("floating", true)) return;
             WindowManager windows = getSystemService(WindowManager.class);
             WindowManager.LayoutParams p = new WindowManager.LayoutParams(Ui.dp(this, 68), Ui.dp(this, 68),
                     WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
@@ -290,11 +551,13 @@ public class GlideService extends AccessibilityService {
             if (panel == null) showPanel();
             status.setText(text);
             LinearLayout shown = panel;
-            ui.postDelayed(() -> { if (panel == shown && worker == null) hidePanel(); }, 4000);
+            ui.postDelayed(() -> { if (panel == shown && worker == null) hidePanel(); },
+                    text.length() > 160 ? 45000 : 4000);
         });
     }
 
     private void stop() {
+        hush();
         Thread t = worker;
         worker = null;
         if (t != null) t.interrupt();
@@ -484,7 +747,7 @@ public class GlideService extends AccessibilityService {
                 WindowManager.LayoutParams.MATCH_PARENT, WindowManager.LayoutParams.WRAP_CONTENT,
                 WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
                 WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE, PixelFormat.TRANSLUCENT);
-        p.gravity = Gravity.BOTTOM;
+        p.gravity = Gravity.TOP;
         getSystemService(WindowManager.class).addView(panel, p);
     }
 
@@ -502,22 +765,6 @@ public class GlideService extends AccessibilityService {
     }
 
     private boolean approve(String question) throws InterruptedException {
-        CountDownLatch latch = new CountDownLatch(1);
-        AtomicBoolean yes = new AtomicBoolean();
-        List<Button> buttons = new ArrayList<>();
-        ui.post(() -> {
-            if (panel == null) return;
-            status.setText("Allow this?\n" + question);
-            for (boolean allow : new boolean[] {true, false}) {
-                Button b = button(allow ? "Allow" : "Cancel", () -> {
-                    yes.set(allow);
-                    for (Button x : buttons) if (panel != null) panel.removeView(x);
-                    latch.countDown();
-                }, allow ? Ui.VIOLET : Ui.FIELD);
-                buttons.add(b);
-                Ui.add(panel, b, 8);
-            }
-        });
-        return latch.await(60, TimeUnit.SECONDS) && yes.get();
+        return ask(question, "");
     }
 }

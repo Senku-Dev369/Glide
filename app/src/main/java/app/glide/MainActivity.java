@@ -2,68 +2,75 @@ package app.glide;
 
 import android.Manifest;
 import android.app.Activity;
+import android.app.AlertDialog;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
 import android.os.Bundle;
 import android.provider.Settings;
 import android.text.InputType;
+import android.view.Gravity;
+import android.view.View;
 import android.view.WindowInsets;
 import android.widget.*;
 
 public class MainActivity extends Activity {
     private EditText key, task;
-    private TextView state;
-    private Switch handsFree, floating, online;
+    private TextView state, hello;
+    private LinearLayout settings;
     private SharedPreferences prefs;
 
     @Override
     protected void onCreate(Bundle saved) {
         super.onCreate(saved);
         prefs = getSharedPreferences("glide", MODE_PRIVATE);
-        LinearLayout page = new LinearLayout(this);
-        page.setOrientation(LinearLayout.VERTICAL);
-        int pad = Ui.dp(this, 20);
+        LinearLayout page = column();
+        int pad = Ui.dp(this, 24);
         page.setPadding(pad, pad, pad, pad);
 
-        TextView title = Ui.text(this, "Glide", 40, 0xFFFFFFFF);
-        title.setTypeface(null, android.graphics.Typeface.BOLD);
-        Ui.add(page, title, 8);
-        Ui.add(page, Ui.text(this, "Say it. Glide does it.", 15, Ui.MUTED), 0);
+        hello = Ui.text(this, "", 28, 0xFFFFFFFF);
+        hello.setGravity(Gravity.CENTER);
+        Ui.add(page, hello, 40);
 
-        LinearLayout voice = card(page);
+        TextView orb = Ui.text(this, "Speak", 22, 0xFFFFFFFF);
+        orb.setGravity(Gravity.CENTER);
+        orb.setBackground(Ui.round(this, 90, Ui.VIOLET, Ui.CYAN));
+        orb.setOnClickListener(v -> speak());
+        LinearLayout.LayoutParams round = new LinearLayout.LayoutParams(Ui.dp(this, 180), Ui.dp(this, 180));
+        round.gravity = Gravity.CENTER_HORIZONTAL;
+        round.topMargin = Ui.dp(this, 40);
+        page.addView(orb, round);
+
         state = Ui.text(this, "", 14, Ui.MUTED);
-        Ui.add(voice, state, 0);
-        Ui.add(voice, Ui.button(this, "Start Glide", v -> startVoice(), Ui.VIOLET, Ui.CYAN), 12);
-        Ui.add(voice, Ui.button(this, "Speak now", v -> {
-            startVoice();
-            if (GlideService.instance != null
-                    && checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
-                startForegroundService(new Intent(this, VoiceService.class).setAction("speak"));
-                moveTaskToBack(true);
-            }
-        }, Ui.FIELD), 12);
-        floating = toggle(voice, "Floating icon", "floating", true);
-        handsFree = toggle(voice, "Hands-free: say \"Glide\" or \"Jarvis\"", "handsfree", false);
-        online = toggle(voice, "Online hearing (Groq key, more accurate)", "online_hearing", true);
-        Ui.add(voice, Ui.button(this, "Turn Glide off", v -> {
+        state.setGravity(Gravity.CENTER);
+        Ui.add(page, state, 20);
+
+        task = field(page, "Or type a command", "");
+        Ui.add(page, Ui.button(this, "Run", v -> runTyped(), Ui.FIELD), 8);
+        Ui.add(page, Ui.button(this, "Settings",
+                v -> settings.setVisibility(settings.getVisibility() == View.GONE ? View.VISIBLE : View.GONE), Ui.BG), 24);
+
+        settings = column();
+        int inner = Ui.dp(this, 16);
+        settings.setPadding(inner, inner, inner, inner);
+        settings.setBackground(Ui.round(this, 24, Ui.CARD));
+        key = field(settings, "Gemini or Groq API key", prefs.getString("key", ""));
+        key.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
+        Ui.add(settings, Ui.button(this, "Save and test key", v -> testKey(), Ui.VIOLET), 8);
+        toggle("Floating icon", "floating", true);
+        toggle("Hands-free: \"Glide\" or \"Jarvis\"", "handsfree", false);
+        toggle("Voice replies", "speak", true);
+        toggle("Type with my keyboard", "keyboard", true);
+        toggle("Online hearing (Groq key)", "online_hearing", true);
+        Ui.add(settings, Ui.button(this, "Accessibility settings",
+                v -> startActivity(new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)), Ui.FIELD), 16);
+        Ui.add(settings, Ui.button(this, "Sir or Ma'am", v -> askGender(), Ui.FIELD), 8);
+        Ui.add(settings, Ui.button(this, "Turn Glide off", v -> {
             stopService(new Intent(this, VoiceService.class));
             state.setText("Glide is off");
-        }, Ui.FIELD), 12);
-
-        LinearLayout type = card(page);
-        task = field(type, "e.g. open YouTube and search Minecraft", "");
-        Ui.add(type, Ui.button(this, "Run", v -> runTyped(), Ui.VIOLET), 12);
-
-        LinearLayout setup = card(page);
-        Ui.add(setup, Ui.text(this, "Setup", 18, 0xFFFFFFFF), 0);
-        key = field(setup, "Gemini or Groq API key", prefs.getString("key", ""));
-        key.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
-        Ui.add(setup, Ui.button(this, "Save and test key", v -> testKey(), Ui.VIOLET), 12);
-        Ui.add(setup, Ui.button(this, "Accessibility settings",
-                v -> startActivity(new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)), Ui.FIELD), 12);
-        Ui.add(setup, Ui.text(this, "Wake word is detected on your phone. Commands and screen text go to "
-                + "your AI provider. Don't use it on banking or private screens.", 12, Ui.MUTED), 12);
+        }, Ui.FIELD), 8);
+        settings.setVisibility(prefs.getString("key", "").isEmpty() ? View.VISIBLE : View.GONE);
+        Ui.add(page, settings, 8);
 
         ScrollView scroll = new ScrollView(this);
         scroll.setBackgroundColor(Ui.BG);
@@ -74,67 +81,53 @@ public class MainActivity extends Activity {
             return insets;
         });
         setContentView(scroll);
+        greet();
+        if (!prefs.contains("title")) askGender();
+    }
+
+    private void askGender() {
+        new AlertDialog.Builder(this)
+                .setTitle("Your gender")
+                .setCancelable(false)
+                .setItems(new String[] {"Male", "Female"}, (d, which) -> {
+                    prefs.edit().putString("title", which == 0 ? "sir" : "ma'am").apply();
+                    greet();
+                })
+                .show();
+    }
+
+    private void greet() {
+        String t = prefs.getString("title", "");
+        hello.setText(t.isEmpty() ? "Hello" : "Hello, " + t);
     }
 
     @Override
     protected void onResume() {
         super.onResume();
-        state.setText(GlideService.instance == null ? "Step 1: turn on Glide in Accessibility settings"
-                : VoiceService.instance == null ? "Ready. Tap Start." : "Glide is on");
+        state.setText(GlideService.instance == null ? "Turn on Glide in Settings > Accessibility settings"
+                : VoiceService.instance == null ? "Ready" : "Glide is on");
     }
 
-    private Switch toggle(LinearLayout box, String label, String pref, boolean fallback) {
-        Switch s = new Switch(this);
-        s.setText(label);
-        s.setTextColor(0xFFFFFFFF);
-        s.setChecked(prefs.getBoolean(pref, fallback));
-        s.setOnCheckedChangeListener((v, on) -> {
-            prefs.edit().putBoolean(pref, on).apply();
-            if (VoiceService.instance != null) startVoice();
-        });
-        Ui.add(box, s, 16);
-        return s;
+    private void speak() {
+        if (!startVoice()) return;
+        startForegroundService(new Intent(this, VoiceService.class).setAction("speak"));
+        moveTaskToBack(true);
     }
 
-    private LinearLayout card(LinearLayout page) {
-        LinearLayout c = new LinearLayout(this);
-        c.setOrientation(LinearLayout.VERTICAL);
-        int p = Ui.dp(this, 16);
-        c.setPadding(p, p, p, p);
-        c.setBackground(Ui.round(this, 24, Ui.CARD));
-        Ui.add(page, c, 16);
-        return c;
-    }
-
-    private EditText field(LinearLayout box, String hint, String value) {
-        EditText e = new EditText(this);
-        e.setHint(hint);
-        e.setText(value);
-        e.setSingleLine();
-        e.setTextColor(0xFFFFFFFF);
-        e.setHintTextColor(Ui.MUTED);
-        int p = Ui.dp(this, 14);
-        e.setBackground(Ui.round(this, 14, Ui.FIELD));
-        e.setPadding(p, p, p, p);
-        Ui.add(box, e, 8);
-        return e;
-    }
-
-    private void saveKey() {
-        prefs.edit().putString("key", key.getText().toString().trim()).apply();
-    }
-
-    private void startVoice() {
+    private boolean startVoice() {
         saveKey();
         if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
             requestPermissions(new String[] {Manifest.permission.RECORD_AUDIO,
                     "android.permission.POST_NOTIFICATIONS"}, 2);
-        } else if (GlideService.instance == null) {
-            toast("Turn on Glide in Accessibility settings first");
-        } else {
-            startForegroundService(new Intent(this, VoiceService.class));
-            state.setText("Glide is on");
+            return false;
         }
+        if (GlideService.instance == null) {
+            toast("Turn on Glide in Accessibility settings first");
+            return false;
+        }
+        startForegroundService(new Intent(this, VoiceService.class));
+        state.setText("Glide is on");
+        return true;
     }
 
     @Override
@@ -172,6 +165,42 @@ public class MainActivity extends Activity {
                 toast(r);
             });
         }).start();
+    }
+
+    private LinearLayout column() {
+        LinearLayout c = new LinearLayout(this);
+        c.setOrientation(LinearLayout.VERTICAL);
+        return c;
+    }
+
+    private void toggle(String label, String pref, boolean fallback) {
+        Switch s = new Switch(this);
+        s.setText(label);
+        s.setTextColor(0xFFFFFFFF);
+        s.setChecked(prefs.getBoolean(pref, fallback));
+        s.setOnCheckedChangeListener((v, on) -> {
+            prefs.edit().putBoolean(pref, on).apply();
+            if (VoiceService.instance != null || (on && pref.equals("handsfree"))) startVoice();
+        });
+        Ui.add(settings, s, 16);
+    }
+
+    private EditText field(LinearLayout box, String hint, String value) {
+        EditText e = new EditText(this);
+        e.setHint(hint);
+        e.setText(value);
+        e.setSingleLine();
+        e.setTextColor(0xFFFFFFFF);
+        e.setHintTextColor(Ui.MUTED);
+        int p = Ui.dp(this, 14);
+        e.setBackground(Ui.round(this, 16, Ui.FIELD));
+        e.setPadding(p, p, p, p);
+        Ui.add(box, e, 16);
+        return e;
+    }
+
+    private void saveKey() {
+        prefs.edit().putString("key", key.getText().toString().trim()).apply();
     }
 
     private void toast(String s) {

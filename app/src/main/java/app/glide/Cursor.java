@@ -43,13 +43,18 @@ final class Cursor extends View {
 
     void moveTo(float toX, float toY, long ms) {
         float fromX = x, fromY = y;
+        // A slight curve, like a hand moving a mouse.
+        float bend = (float) (Math.random() - 0.5) * 0.35f;
+        float midX = (fromX + toX) / 2 - (toY - fromY) * bend;
+        float midY = (fromY + toY) / 2 + (toX - fromX) * bend;
         ValueAnimator a = ValueAnimator.ofFloat(0, 1).setDuration(ms);
         a.setInterpolator(new AccelerateDecelerateInterpolator());
         a.addUpdateListener(v -> {
             if (!isAttachedToWindow()) return;
             float f = (float) v.getAnimatedValue();
-            x = fromX + (toX - fromX) * f;
-            y = fromY + (toY - fromY) * f;
+            float g = 1 - f;
+            x = g * g * fromX + 2 * g * f * midX + f * f * toX;
+            y = g * g * fromY + 2 * g * f * midY + f * f * toY;
             position();
             windows.updateViewLayout(this, place);
         });

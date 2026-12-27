@@ -6,46 +6,116 @@ import java.util.Locale;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
-/** Understands everyday commands on the phone itself, with no AI and no internet. */
+/** Understands everyday commands on the phone itself, with no AI. */
 final class Commands {
     static final class Step {
-        final String verb, arg;
-        Step(String verb, String arg) { this.verb = verb; this.arg = arg; }
-        @Override public String toString() { return verb + "(" + arg + ")"; }
+        final String verb, arg, extra, app;
+        Step(String verb, String arg, String extra, String app) {
+            this.verb = verb;
+            this.arg = arg;
+            this.extra = extra;
+            this.app = app;
+        }
+        @Override public String toString() {
+            return verb + "(" + arg + (extra.isEmpty() ? "" : "|" + extra) + (app.isEmpty() ? "" : "|" + app) + ")";
+        }
     }
 
-    private static final String VERBS = "open|launch|search|play|scroll|go|type|write|tap|click|press";
+    private static final String VERBS = "open|launch|search|play|pause|scroll|go|close|type|write|tap|click|press"
+            + "|turn|switch|find|take|show|volume|increase|decrease|send|message|mute|next";
+    private static final String CHAT = "(whatsapp|whats app|messenger|telegram|instagram|messages|viber|snapchat)";
+    private static final String TOGGLES = "(wi ?fi|bluetooth|airplane mode|aeroplane mode|location|hotspot"
+            + "|mobile data|dark theme|dark mode|auto ?rotate|battery saver|night light)";
+
+    static String clean(String said) {
+        String t = said.toLowerCase(Locale.ROOT).replaceAll("[^\\p{L}\\p{M}\\p{N} ]", " ")
+                .replaceAll("\\s+", " ").trim();
+        return t.replaceFirst("^(?:(?:hey|ok|okay|glide|jarvis|please|can you|could you|will you) )+", "")
+                .replaceFirst("(?: (?:please|sir|for me))+$", "");
+    }
 
     /** Returns null when any part needs the AI. */
     static List<Step> parse(String said) {
-        String t = said.toLowerCase(Locale.ROOT).replaceAll("[^\\p{L}\\p{M}\\p{N} ]", " ")
-                .replaceAll("\\s+", " ").trim();
-        t = t.replaceFirst("^(?:(?:hey|ok|okay|glide|jarvis|please|can you|could you) )+", "")
-                .replaceFirst(" please$", "");
+        String t = clean(said);
         if (t.isEmpty()) return null;
+        List<Step> steps = new ArrayList<>();
+        // Messages come first: their text may contain "and".
+        Step message = message(t);
+        if (message != null) {
+            steps.add(message);
+            return steps;
+        }
         String[] parts = t.split(" (?:and then|then|and) (?=(?:" + VERBS + ")\\b)"
                 + "|(?<=^open [\\p{L}\\p{N}]{1,30}) (?=search )");
-        List<Step> steps = new ArrayList<>();
         for (String part : parts) {
-            Matcher m;
-            if ((m = match(part, "(?:open|launch) (.+)")) != null) add(steps, "open", m.group(1));
-            else if ((m = match(part, "(search|play)(?: for)? (.+?) (?:on|in) (youtube|you tube|chrome|google|play store|spotify)")) != null) {
-                add(steps, "open", m.group(3));
-                add(steps, m.group(1), m.group(2));
-            } else if (match(part, "(?:click|tap|press)(?: on)?(?: the)? search(?: button| icon)?") != null) add(steps, "submit", "");
-            else if ((m = match(part, "(search|play)(?: for)? (.+)")) != null) add(steps, m.group(1), m.group(2));
-            else if ((m = match(part, "(?:type|write) (.+)")) != null) add(steps, "type", m.group(1));
-            else if ((m = match(part, "(?:click|tap|press)(?: on)?(?: the)? (.+)")) != null) add(steps, "tap", m.group(1));
-            else if ((m = match(part, "scroll (up|down)")) != null) add(steps, "scroll_" + m.group(1), "");
-            else if (match(part, "(?:go )?back") != null) add(steps, "back", "");
-            else if (match(part, "(?:go )?(?:to )?home(?: screen)?") != null) add(steps, "home", "");
-            else return null;
+            Step step = one(part);
+            if (step == null) return null;
+            if (!step.app.isEmpty()) steps.add(new Step("open", step.app, "", ""));
+            steps.add(new Step(step.verb, step.arg, step.extra, ""));
         }
         return steps;
     }
 
-    private static void add(List<Step> steps, String verb, String arg) {
-        steps.add(new Step(verb, arg.trim()));
+    private static Step message(String t) {
+        String start = "^(?:open " + CHAT + " and )?(?:send )?(?:a )?(?:message|text)(?: to)? ";
+        Matcher m;
+        if ((m = match(t, start + "(.+?) (?:on|in) " + CHAT + " (?:saying|that says|say) (.+)")) != null) {
+            return new Step("message", m.group(2), m.group(4), m.group(3));
+        }
+        if ((m = match(t, start + "(.+?) (?:saying|that says|say) (.+?)(?: (?:on|in) " + CHAT + ")?")) != null) {
+            String app = m.group(4) != null ? m.group(4) : m.group(1) != null ? m.group(1) : "whatsapp";
+            return new Step("message", m.group(2), m.group(3), app);
+        }
+        if ((m = match(t, "^send (.+?) to (.+?) (?:on|in) " + CHAT)) != null) {
+            return new Step("message", m.group(2), m.group(1), m.group(3));
+        }
+        return null;
+    }
+
+    private static Step one(String p) {
+        Matcher m;
+        if ((m = match(p, "(?:turn|switch) (on|off) (?:the |my )?(?:flash ?light|flash|torch)(?: light)?")) != null
+                || (m = match(p, "(?:turn|switch) (?:the |my )?(?:flash ?light|flash|torch)(?: light)? (on|off)")) != null
+                || (m = match(p, "(?:flash ?light|flash light|torch) (on|off)")) != null) {
+            return step("torch", m.group(1));
+        }
+        if ((m = match(p, "(?:turn|switch) (on|off) (?:the |my )?" + TOGGLES)) != null) {
+            return new Step("toggle", m.group(2), m.group(1), "");
+        }
+        if ((m = match(p, "(?:turn|switch) (?:the |my )?" + TOGGLES + " (on|off)")) != null) {
+            return new Step("toggle", m.group(1), m.group(2), "");
+        }
+        if (match(p, "(?:volume up|increase (?:the )?volume|turn up (?:the )?volume|turn (?:the )?volume up)") != null) return step("volume", "up");
+        if (match(p, "(?:volume down|decrease (?:the )?volume|turn down (?:the )?volume|turn (?:the )?volume down)") != null) return step("volume", "down");
+        if (match(p, "mute(?: (?:the )?(?:volume|phone|sound))?") != null) return step("volume", "mute");
+        if (match(p, "(?:pause|stop|resume)(?: (?:the )?(?:video|music|song))?|play (?:the )?(?:video|music|song)") != null) return step("media", "toggle");
+        if (match(p, "next (?:video|song|track)") != null) return step("media", "next");
+        if (match(p, "previous (?:video|song|track)") != null) return step("media", "previous");
+        if (match(p, "(?:close|exit|quit|leave)(?: (?:the|this))?(?: youtube)? video|(?:go )?back from (?:the |this )?(?:youtube )?video") != null) return step("close_video", "");
+        if (match(p, "(?:go )?back|go to (?:the )?previous (?:page|screen)") != null) return step("back", "");
+        if (match(p, "(?:go )?(?:to )?home(?: screen)?|(?:close|exit)(?: (?:the|this))? app") != null) return step("home", "");
+        if (match(p, "take (?:a )?screen ?shot") != null) return step("screenshot", "");
+        if (match(p, "(?:show|open) (?:my |the )?notifications?(?: panel)?") != null) return step("notifications", "");
+        if (match(p, "(?:show|open) (?:my |the )?(?:recent apps|recents)") != null) return step("recents", "");
+        if (match(p, "lock (?:my |the )?(?:phone|screen)") != null) return step("lock", "");
+        if (match(p, "(?:what s|what is|tell me)?(?: ?the)? ?time(?: is it)?|what time is it") != null) return step("time", "");
+        if (match(p, "(?:what s |what is |check |tell me )?(?:my |the )?battery(?: level| percentage)?") != null) return step("battery", "");
+        if ((m = match(p, "(search|play|find)(?: for)? (.+?) (?:on|in) (youtube|you tube|chrome|google|play store|spotify)")) != null) {
+            String verb = m.group(1).equals("find") ? "search" : m.group(1);
+            return new Step(verb, m.group(2), "", m.group(3));
+        }
+        if ((m = match(p, "(?:find|look up|search (?:the )?(?:web|internet|online) for|tell me about|find out about) (.+)")) != null) return step("find", m.group(1));
+        if ((m = match(p, "(?:open|launch) (.+)")) != null) return step("open", m.group(1));
+        if (match(p, "(?:click|tap|press)(?: on)?(?: the)? search(?: button| icon)?") != null) return step("submit", "");
+        if ((m = match(p, "(search|play)(?: for)? (.+)")) != null) return step(m.group(1), m.group(2));
+        if ((m = match(p, "(?:type|write) (.+)")) != null) return step("type", m.group(1));
+        if ((m = match(p, "(?:click|tap|press)(?: on)?(?: the)? (.+)")) != null) return step("tap", m.group(1));
+        if ((m = match(p, "scroll (up|down)")) != null) return step("scroll_" + m.group(1), "");
+        return null;
+    }
+
+    private static Step step(String verb, String arg) {
+        return new Step(verb, arg.trim(), "", "");
     }
 
     private static Matcher match(String s, String regex) {
@@ -77,7 +147,7 @@ final class Commands {
         return best;
     }
 
-    private static String squash(String s) {
+    static String squash(String s) {
         return s.toLowerCase(Locale.ROOT).replaceAll("[^\\p{L}\\p{N}]", "");
     }
 
