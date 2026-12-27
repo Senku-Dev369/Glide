@@ -6,12 +6,15 @@ import android.app.NotificationManager;
 import android.app.PendingIntent;
 import android.app.Service;
 import android.content.Intent;
+import android.content.SharedPreferences;
 import android.content.pm.ServiceInfo;
 import android.media.AudioAttributes;
 import android.media.AudioFormat;
 import android.media.AudioRecord;
 import android.media.AudioTrack;
 import android.media.MediaRecorder;
+import android.media.audiofx.AutomaticGainControl;
+import android.media.audiofx.NoiseSuppressor;
 import android.os.IBinder;
 import org.json.JSONObject;
 import org.vosk.Model;
@@ -32,11 +35,18 @@ public class VoiceService extends Service {
     public int onStartCommand(Intent intent, int flags, int startId) {
         NotificationManager nm = getSystemService(NotificationManager.class);
         nm.createNotificationChannel(new NotificationChannel("glide", "Glide", NotificationManager.IMPORTANCE_LOW));
+        if (intent != null && "off".equals(intent.getAction())) {
+            stopSelf();
+            return START_NOT_STICKY;
+        }
         PendingIntent open = PendingIntent.getActivity(this, 0, new Intent(this, MainActivity.class),
                 PendingIntent.FLAG_IMMUTABLE);
         Notification note = new Notification.Builder(this, "glide")
                 .setSmallIcon(R.drawable.plane).setContentTitle("Glide is on")
-                .setContentText("Tap to open").setContentIntent(open).build();
+                .setContentText("Tap to open").setContentIntent(open)
+                .addAction(action("Speak", "speak", 1))
+                .addAction(action("Turn off", "off", 2))
+                .build();
         try {
             startForeground(1, note, ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE);
         } catch (Exception e) {
@@ -44,7 +54,12 @@ public class VoiceService extends Service {
             return START_NOT_STICKY;
         }
         instance = this;
-        if (GlideService.instance != null) GlideService.instance.showBubble();
+        if (GlideService.instance != null) {
+            if (getSharedPreferences("glide", MODE_PRIVATE).getBoolean("floating", true)) {
+                GlideService.instance.showBubble();
+            } else GlideService.instance.hideBubble();
+        }
+        if (intent != null && "speak".equals(intent.getAction())) listenNow = true;
         if (thread == null) {
             running = true;
             StorageService.unpack(this, "model-en-us", "model", m -> {
@@ -55,6 +70,12 @@ public class VoiceService extends Service {
             }, e -> show("Voice model failed to load"));
         }
         return START_NOT_STICKY;
+    }
+
+    private Notification.Action action(String title, String name, int code) {
+        PendingIntent p = PendingIntent.getService(this, code,
+                new Intent(this, VoiceService.class).setAction(name), PendingIntent.FLAG_IMMUTABLE);
+        return new Notification.Action.Builder(null, title, p).build();
     }
 
     @Override
@@ -89,8 +110,10 @@ public class VoiceService extends Service {
                 if (mic == null) mic = open();
                 if (!listenNow) {
                     int n = mic.read(buffer, 0, buffer.length);
-                    if (n <= 0 || !wake.acceptWaveForm(buffer, n)) continue;
-                    String heard = new JSONObject(wake.getResult()).optString("text");
+                    if (n <= 0) continue;
+                    String heard = wake.acceptWaveForm(buffer, n)
+                            ? new JSONObject(wake.getResult()).optString("text")
+                            : new JSONObject(wake.getPartialResult()).optString("partial");
                     if (!heard.contains("glide") && !heard.contains("jarvis")) continue;
                 }
                 listenNow = false;
@@ -112,7 +135,9 @@ public class VoiceService extends Service {
     private AudioRecord open() {
         int min = AudioRecord.getMinBufferSize(RATE, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT);
         AudioRecord mic = new AudioRecord(MediaRecorder.AudioSource.VOICE_RECOGNITION, RATE,
-                AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT, Math.max(min, RATE));
+                AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT, Math.max(min, RATE * 4));
+        if (NoiseSuppressor.isAvailable()) NoiseSuppressor.create(mic.getAudioSessionId());
+        if (AutomaticGainControl.isAvailable()) AutomaticGainControl.create(mic.getAudioSessionId());
         mic.startRecording();
         return mic;
     }
@@ -128,13 +153,11 @@ public class VoiceService extends Service {
         glide.mode(Bubble.LISTENING);
         glide.status("Listening...");
         chime(660, 990);
-        // Throw away what was recorded while the chime played.
-        short[] buffer = new short[1600];
-        for (int i = 0; i < 3; i++) mic.read(buffer, 0, buffer.length);
 
+        short[] buffer = new short[1600];
         short[] all = new short[RATE * 12];
-        int length = 0, quiet = 0;
-        double noise = 300;
+        int length = 0, quiet = 0, peak = 1;
+        double noise = 120;
         boolean spoke = false;
         String local = "";
         try (Recognizer words = new Recognizer(model, RATE)) {
@@ -147,28 +170,38 @@ public class VoiceService extends Service {
                     local += " " + new JSONObject(words.getResult()).optString("text");
                 }
                 double sum = 0;
-                for (int i = 0; i < n; i++) sum += (double) buffer[i] * buffer[i];
+                for (int i = 0; i < n; i++) {
+                    sum += (double) buffer[i] * buffer[i];
+                    peak = Math.max(peak, Math.abs((int) buffer[i]));
+                }
                 double level = Math.sqrt(sum / n);
-                if (level > Math.max(600, noise * 2.5)) {
+                // The first moment holds our own chime, so it doesn't count as speech.
+                if (length <= RATE * 4 / 10) continue;
+                if (level > Math.max(220, noise * 2.2)) {
                     spoke = true;
                     quiet = 0;
                 } else {
                     quiet += n;
                     noise = noise * 0.9 + level * 0.1;
                 }
-                if (spoke && quiet > RATE * 13 / 10) break;
-                if (!spoke && length > RATE * 5) break;
+                if (spoke && quiet > RATE * 11 / 10) break;
+                if (!spoke && length > RATE * 6) break;
             }
             local += " " + new JSONObject(words.getFinalResult()).optString("text");
         }
         chime(990, 660);
         glide.mode(Bubble.IDLE);
-        String key = getSharedPreferences("glide", MODE_PRIVATE).getString("key", "");
+        SharedPreferences prefs = getSharedPreferences("glide", MODE_PRIVATE);
+        String key = prefs.getString("key", "");
         String said = local.trim();
-        if (spoke && Ai.groq(key)) {
+        spoke |= !said.isEmpty();
+        if (spoke && Ai.groq(key) && prefs.getBoolean("online_hearing", true)) {
             glide.status("Understanding...");
+            // Make quiet speech louder before sending it.
+            float gain = Math.min(8f, 28000f / peak);
+            for (int i = 0; i < length; i++) all[i] = (short) Math.max(-32768, Math.min(32767, all[i] * gain));
             try {
-                said = Ai.transcribe(key, all, length);
+                said = Ai.transcribe(key, all, length, "Phone commands like: open YouTube and search Minecraft.");
             } catch (Exception e) {
                 show("Using offline hearing: " + e.getMessage());
             }

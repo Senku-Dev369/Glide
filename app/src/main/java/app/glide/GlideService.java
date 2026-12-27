@@ -28,7 +28,7 @@ import java.util.regex.Pattern;
 
 public class GlideService extends AccessibilityService {
     static volatile GlideService instance;
-    private static final int MAX_STEPS = 25;
+    private static final int MAX_STEPS = 12;
     private static final Pattern RISKY = Pattern.compile(
             "\\b(send|delete|remove|pay|buy|order|purchase|transfer|post|publish|share|install|uninstall|call|confirm|submit|reset|erase)\\b",
             Pattern.CASE_INSENSITIVE);
@@ -37,6 +37,7 @@ public class GlideService extends AccessibilityService {
     private volatile Thread worker;
     private LinearLayout panel;
     private Bubble bubble;
+    private volatile Cursor cursor;
     private TextView status;
 
     @Override protected void onServiceConnected() {
@@ -57,39 +58,199 @@ public class GlideService extends AccessibilityService {
     void run(String task) {
         ui.post(() -> {
             stop();
-            if (quick(task)) return;
+            List<Commands.Step> steps = Commands.parse(task);
             String key = getSharedPreferences("glide", MODE_PRIVATE).getString("key", "");
             showPanel();
             status.setText("\"" + task + "\"");
             mode(Bubble.WORKING);
-            Thread t = new Thread(() -> loop(key, task));
+            cursor = new Cursor(this);
+            Thread t = new Thread(() -> {
+                if (steps != null) offline(steps);
+                else loop(key, task);
+            });
             worker = t;
             t.start();
         });
     }
 
-    /** Simple commands run at once, without the AI. */
-    private boolean quick(String task) {
-        String t = task.toLowerCase(Locale.ROOT).replaceAll("[^\\p{L}\\p{N} ]", "").trim()
-                .replaceFirst("^(hey )?(glide|jarvis) ", "");
-        boolean done;
-        if (t.equals("go home") || t.equals("home")) done = performGlobalAction(GLOBAL_ACTION_HOME);
-        else if (t.equals("go back") || t.equals("back")) done = performGlobalAction(GLOBAL_ACTION_BACK);
-        else if (t.equals("scroll down") || t.equals("scroll up")) done = act(new JSONObject(), t.replace(' ', '_'), null);
-        else if (t.startsWith("open ")) {
-            String name = t.substring(5).trim();
-            Intent i = getPackageManager().getLaunchIntentForPackage(packageFor(name));
-            if (i == null) return false;
-            startActivity(i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
-            done = true;
-        } else return false;
-        if (done) flash("Done: " + t);
-        return done;
+    private void offline(List<Commands.Step> steps) {
+        String result = "Done";
+        try {
+            Thread.sleep(400);
+            for (int i = 0; i < steps.size() && active(); i++) {
+                Commands.Step step = steps.get(i);
+                String next = i + 1 < steps.size() ? steps.get(i + 1).verb : "";
+                say(step.verb.replace('_', ' ') + " " + step.arg);
+                String problem = perform(step, next.equals("search") || next.equals("play"));
+                if (problem != null) {
+                    result = problem;
+                    break;
+                }
+                Thread.sleep(500);
+            }
+        } catch (InterruptedException e) {
+            return;
+        } catch (Exception e) {
+            result = "Error: " + e.getMessage();
+        }
+        finish(result);
+    }
+
+    /** Returns null on success, or what went wrong. */
+    private String perform(Commands.Step step, boolean fresh) throws InterruptedException {
+        switch (step.verb) {
+            case "open":
+                return open(step.arg, fresh) ? null : "I couldn't find the app " + step.arg;
+            case "search":
+                return search(step.arg) ? null : "I couldn't search here";
+            case "play":
+                if (!search(step.arg)) return "I couldn't search here";
+                Thread.sleep(2500);
+                AccessibilityNodeInfo video = waitFor(n -> !n.isEditable()
+                        && lower(n).contains("play video"), 4000);
+                return video != null && tap(video) ? null : "Results are open. Tap the one you want.";
+            case "type": {
+                AccessibilityNodeInfo field = waitFor(AccessibilityNodeInfo::isEditable, 4000);
+                return field != null && type(field, step.arg) ? null : "No text box found";
+            }
+            case "submit":
+                return submit("") ? null : "Nothing to search";
+            case "tap": {
+                AccessibilityNodeInfo n = waitFor(x -> lower(x).equals(step.arg), 2500);
+                if (n == null) n = waitFor(x -> lower(x).contains(step.arg), 2500);
+                if (n == null) return "I can't see " + step.arg;
+                if (RISKY.matcher(label(n)).find() && !approve("Tap " + label(n))) return "Cancelled";
+                return tap(n) ? null : "Couldn't tap " + step.arg;
+            }
+            default:
+                return act(new JSONObject(), step.verb, null) ? null : "Couldn't " + step.verb;
+        }
+    }
+
+    private boolean open(String name, boolean fresh) throws InterruptedException {
+        List<ResolveInfo> apps = launchable();
+        List<String> names = new ArrayList<>();
+        for (ResolveInfo r : apps) names.add(r.loadLabel(getPackageManager()).toString());
+        int i = Commands.bestMatch(name, names);
+        if (i < 0) return false;
+        String pack = apps.get(i).activityInfo.packageName;
+        Intent intent = getPackageManager().getLaunchIntentForPackage(pack);
+        if (intent == null) return false;
+        intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+        // Start on the app's first screen when a search follows.
+        if (fresh) intent.addFlags(Intent.FLAG_ACTIVITY_CLEAR_TASK);
+        startActivity(intent);
+        for (int wait = 0; wait < 30; wait++) {
+            Thread.sleep(200);
+            AccessibilityNodeInfo root = getRootInActiveWindow();
+            if (root != null && pack.contentEquals(root.getPackageName())) break;
+        }
+        Thread.sleep(800);
+        return true;
+    }
+
+    private boolean search(String query) throws InterruptedException {
+        AccessibilityNodeInfo field = null;
+        for (int attempt = 0; attempt < 3 && field == null && active(); attempt++) {
+            field = waitFor(AccessibilityNodeInfo::isEditable, attempt == 0 ? 800 : 2500);
+            if (field != null) break;
+            AccessibilityNodeInfo button = waitFor(n -> lower(n).equals("search"), 3000);
+            if (button == null) button = waitFor(n -> lower(n).contains("search"), 1500);
+            if (button == null || !tap(button)) break;
+        }
+        if (field == null) field = waitFor(AccessibilityNodeInfo::isEditable, 1500);
+        return field != null && type(field, query) && submit(query);
+    }
+
+    private boolean type(AccessibilityNodeInfo field, String text) throws InterruptedException {
+        if (field.isPassword()) return false;
+        tap(field);
+        Thread.sleep(400);
+        field.refresh();
+        field.performAction(AccessibilityNodeInfo.ACTION_FOCUS);
+        Bundle b = new Bundle();
+        b.putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text);
+        return field.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, b);
+    }
+
+    private boolean submit(String query) throws InterruptedException {
+        Thread.sleep(700);
+        AccessibilityNodeInfo field = findFocus(AccessibilityNodeInfo.FOCUS_INPUT);
+        if (field == null) field = waitFor(AccessibilityNodeInfo::isEditable, 1500);
+        if (field != null && field.performAction(
+                AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.getId())) return true;
+        // Some apps ignore Enter: tap the matching suggestion instead.
+        AccessibilityNodeInfo hint = query.isEmpty() ? null
+                : waitFor(n -> !n.isEditable() && lower(n).contains(query), 2000);
+        return hint != null && tap(hint);
+    }
+
+    private interface Match { boolean test(AccessibilityNodeInfo n); }
+
+    private AccessibilityNodeInfo waitFor(Match match, long ms) throws InterruptedException {
+        long end = System.currentTimeMillis() + ms;
+        do {
+            AccessibilityNodeInfo found = find(getRootInActiveWindow(), match, 0);
+            if (found != null) return found;
+            Thread.sleep(250);
+        } while (System.currentTimeMillis() < end && active());
+        return null;
+    }
+
+    private AccessibilityNodeInfo find(AccessibilityNodeInfo n, Match match, int depth) {
+        if (n == null || depth > 40) return null;
+        if (n.isVisibleToUser() && match.test(n)) return n;
+        for (int i = 0; i < n.getChildCount(); i++) {
+            AccessibilityNodeInfo found = find(n.getChild(i), match, depth + 1);
+            if (found != null) return found;
+        }
+        return null;
+    }
+
+    private static String lower(AccessibilityNodeInfo n) {
+        return label(n).toLowerCase(Locale.ROOT).trim();
+    }
+
+    /** Moves the cursor to the element, then presses it. */
+    private boolean tap(AccessibilityNodeInfo node) throws InterruptedException {
+        Rect r = new Rect();
+        node.getBoundsInScreen(r);
+        point(r.centerX(), r.centerY());
+        for (AccessibilityNodeInfo n = node; n != null; n = n.getParent()) {
+            if (n.isClickable() && n.performAction(AccessibilityNodeInfo.ACTION_CLICK)) return true;
+        }
+        return gesture(r.centerX(), r.centerY(), r.centerX(), r.centerY(), 60);
+    }
+
+    private void point(int x, int y) throws InterruptedException {
+        Cursor c = cursor;
+        if (c == null) return;
+        ui.post(() -> c.moveTo(x, y, 450));
+        Thread.sleep(500);
+        ui.post(() -> c.press(true));
+        Thread.sleep(160);
+        ui.post(() -> c.press(false));
+    }
+
+    private void finish(String message) {
+        Thread me = Thread.currentThread();
+        ui.post(() -> {
+            if (worker != me) return;
+            worker = null;
+            removeCursor();
+            mode(Bubble.IDLE);
+            flash(message);
+        });
+    }
+
+    private void removeCursor() {
+        if (cursor != null) cursor.remove();
+        cursor = null;
     }
 
     void showBubble() {
         ui.post(() -> {
-            if (bubble != null) return;
+            if (bubble != null || !getSharedPreferences("glide", MODE_PRIVATE).getBoolean("floating", true)) return;
             WindowManager windows = getSystemService(WindowManager.class);
             WindowManager.LayoutParams p = new WindowManager.LayoutParams(Ui.dp(this, 68), Ui.dp(this, 68),
                     WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
@@ -138,14 +299,21 @@ public class GlideService extends AccessibilityService {
         worker = null;
         if (t != null) t.interrupt();
         mode(Bubble.IDLE);
-        if (Looper.myLooper() == Looper.getMainLooper()) hidePanel();
-        else ui.post(this::hidePanel);
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            removeCursor();
+            hidePanel();
+        } else ui.post(() -> {
+            removeCursor();
+            hidePanel();
+        });
     }
 
     private boolean active() { return worker == Thread.currentThread(); }
 
     private void loop(String key, String task) {
         StringBuilder history = new StringBuilder();
+        String last = "";
+        int repeats = 0;
         String result = "Stopped: too many steps";
         try {
             Thread.sleep(1200);
@@ -168,6 +336,13 @@ public class GlideService extends AccessibilityService {
                     break;
                 }
                 if (!active()) return;
+                String now = action + "|" + id + "|" + a.optString("text");
+                repeats = now.equals(last) ? repeats + 1 : 0;
+                last = now;
+                if (repeats >= 2) {
+                    result = "Stopped: it was repeating itself";
+                    break;
+                }
                 boolean ok = act(a, action, node);
                 history.append(step).append(". ").append(action).append(' ')
                         .append(label(node)).append(' ').append(a.optString("text"))
@@ -179,15 +354,7 @@ public class GlideService extends AccessibilityService {
         } catch (Exception e) {
             result = "Error: " + e.getMessage();
         }
-        if (!active()) return;
-        String message = result;
-        Thread me = Thread.currentThread();
-        ui.post(() -> {
-            if (worker != me) return;
-            worker = null;
-            mode(Bubble.IDLE);
-            flash(message);
-        });
+        finish(result);
     }
 
     private String describe(List<AccessibilityNodeInfo> nodes) {
@@ -232,7 +399,7 @@ public class GlideService extends AccessibilityService {
 
     private boolean needsApproval(JSONObject a, String action, AccessibilityNodeInfo node) {
         if (a.optBoolean("risky")) return true;
-        if (action.equals("enter")) return true;
+        if (action.equals("enter") && !lower(node).contains("search")) return true;
         if (!action.equals("tap")) return false;
         // Buttons often keep their text in a child view.
         StringBuilder all = new StringBuilder(label(node));
@@ -240,27 +407,16 @@ public class GlideService extends AccessibilityService {
         return RISKY.matcher(all).find();
     }
 
-    private boolean act(JSONObject a, String action, AccessibilityNodeInfo node) {
+    private boolean act(JSONObject a, String action, AccessibilityNodeInfo node) throws InterruptedException {
         switch (action) {
             case "open":
-                Intent i = getPackageManager().getLaunchIntentForPackage(packageFor(a.optString("text")));
-                if (i == null) return false;
-                i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-                startActivity(i);
-                return true;
+                return open(a.optString("text"), false);
+            case "search":
+                return search(a.optString("text"));
             case "tap":
-                if (node == null) return false;
-                for (AccessibilityNodeInfo n = node; n != null; n = n.getParent()) {
-                    if (n.isClickable() && n.performAction(AccessibilityNodeInfo.ACTION_CLICK)) return true;
-                }
-                Rect r = new Rect();
-                node.getBoundsInScreen(r);
-                return gesture(r.centerX(), r.centerY(), r.centerX(), r.centerY(), 60);
+                return node != null && tap(node);
             case "type":
-                if (node == null || node.isPassword()) return false;
-                Bundle b = new Bundle();
-                b.putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, a.optString("text"));
-                return node.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, b);
+                return node != null && type(node, a.optString("text"));
             case "enter":
                 return node != null && node.performAction(
                         AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.getId());
@@ -269,7 +425,20 @@ public class GlideService extends AccessibilityService {
                 int w = getResources().getDisplayMetrics().widthPixels;
                 int h = getResources().getDisplayMetrics().heightPixels;
                 boolean down = action.equals("scroll_down");
-                return gesture(w / 2, h * (down ? 7 : 3) / 10, w / 2, h * (down ? 3 : 7) / 10, 350);
+                int from = h * (down ? 7 : 3) / 10, to = h * (down ? 3 : 7) / 10;
+                Cursor c = cursor;
+                if (c != null) {
+                    ui.post(() -> c.moveTo(w / 2f, from, 300));
+                    Thread.sleep(350);
+                    ui.post(() -> {
+                        c.press(true);
+                        c.moveTo(w / 2f, to, 400);
+                    });
+                }
+                boolean swiped = gesture(w / 2, from, w / 2, to, 400);
+                Thread.sleep(450);
+                if (c != null) ui.post(() -> c.press(false));
+                return swiped;
             case "back":
                 return performGlobalAction(GLOBAL_ACTION_BACK);
             case "home":
@@ -299,15 +468,6 @@ public class GlideService extends AccessibilityService {
         StringBuilder s = new StringBuilder();
         for (ResolveInfo r : launchable()) s.append(r.loadLabel(getPackageManager())).append(", ");
         return s.toString();
-    }
-
-    private String packageFor(String name) {
-        for (ResolveInfo r : launchable()) {
-            if (r.loadLabel(getPackageManager()).toString().equalsIgnoreCase(name.trim())) {
-                return r.activityInfo.packageName;
-            }
-        }
-        return name;
     }
 
     private void showPanel() {

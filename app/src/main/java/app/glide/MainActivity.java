@@ -14,7 +14,7 @@ import android.widget.*;
 public class MainActivity extends Activity {
     private EditText key, task;
     private TextView state;
-    private Switch handsFree;
+    private Switch handsFree, floating, online;
     private SharedPreferences prefs;
 
     @Override
@@ -34,23 +34,25 @@ public class MainActivity extends Activity {
         LinearLayout voice = card(page);
         state = Ui.text(this, "", 14, Ui.MUTED);
         Ui.add(voice, state, 0);
-        Ui.add(voice, Ui.button(this, "Start Glide (floating icon)", v -> startVoice(), Ui.VIOLET, Ui.CYAN), 12);
-        handsFree = new Switch(this);
-        handsFree.setText("Hands-free: say \"Glide\" or \"Jarvis\"");
-        handsFree.setTextColor(0xFFFFFFFF);
-        handsFree.setChecked(prefs.getBoolean("handsfree", false));
-        handsFree.setOnCheckedChangeListener((v, on) -> {
-            prefs.edit().putBoolean("handsfree", on).apply();
-            if (on || VoiceService.instance != null) startVoice();
-        });
-        Ui.add(voice, handsFree, 16);
+        Ui.add(voice, Ui.button(this, "Start Glide", v -> startVoice(), Ui.VIOLET, Ui.CYAN), 12);
+        Ui.add(voice, Ui.button(this, "Speak now", v -> {
+            startVoice();
+            if (GlideService.instance != null
+                    && checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
+                startForegroundService(new Intent(this, VoiceService.class).setAction("speak"));
+                moveTaskToBack(true);
+            }
+        }, Ui.FIELD), 12);
+        floating = toggle(voice, "Floating icon", "floating", true);
+        handsFree = toggle(voice, "Hands-free: say \"Glide\" or \"Jarvis\"", "handsfree", false);
+        online = toggle(voice, "Online hearing (Groq key, more accurate)", "online_hearing", true);
         Ui.add(voice, Ui.button(this, "Turn Glide off", v -> {
             stopService(new Intent(this, VoiceService.class));
             state.setText("Glide is off");
         }, Ui.FIELD), 12);
 
         LinearLayout type = card(page);
-        task = field(type, "Type a command, e.g. open YouTube", "");
+        task = field(type, "e.g. open YouTube and search Minecraft", "");
         Ui.add(type, Ui.button(this, "Run", v -> runTyped(), Ui.VIOLET), 12);
 
         LinearLayout setup = card(page);
@@ -79,6 +81,19 @@ public class MainActivity extends Activity {
         super.onResume();
         state.setText(GlideService.instance == null ? "Step 1: turn on Glide in Accessibility settings"
                 : VoiceService.instance == null ? "Ready. Tap Start." : "Glide is on");
+    }
+
+    private Switch toggle(LinearLayout box, String label, String pref, boolean fallback) {
+        Switch s = new Switch(this);
+        s.setText(label);
+        s.setTextColor(0xFFFFFFFF);
+        s.setChecked(prefs.getBoolean(pref, fallback));
+        s.setOnCheckedChangeListener((v, on) -> {
+            prefs.edit().putBoolean(pref, on).apply();
+            if (VoiceService.instance != null) startVoice();
+        });
+        Ui.add(box, s, 16);
+        return s;
     }
 
     private LinearLayout card(LinearLayout page) {
