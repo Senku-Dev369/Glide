@@ -21,7 +21,7 @@ final class Commands {
         }
     }
 
-    private static final String VERBS = "open|launch|search|play|pause|scroll|go|close|type|write|tap|click|press"
+    private static final String VERBS = "enable|disable|open|launch|search|play|pause|scroll|go|close|type|write|tap|click|press"
             + "|turn|switch|find|take|show|volume|increase|decrease|send|message|mute|next";
     private static final String CHAT = "(whatsapp|whats app|messenger|telegram|instagram|messages|viber|snapchat)";
     private static final String TOGGLES = "(wi ?fi|bluetooth|airplane mode|aeroplane mode|location|hotspot"
@@ -78,6 +78,11 @@ final class Commands {
                 || (m = match(p, "(?:turn|switch) (?:the |my )?(?:flash ?light|flash|torch)(?: light)? (on|off)")) != null
                 || (m = match(p, "(?:flash ?light|flash light|torch) (on|off)")) != null) {
             return step("torch", m.group(1));
+        }
+        if (match(p, "(?:close|disable) (?:the |my )?(?:flash ?light|flash light|torch)") != null) return step("torch", "off");
+        if (match(p, "enable (?:the |my )?(?:flash ?light|flash light|torch)") != null) return step("torch", "on");
+        if ((m = match(p, "(close|disable|enable) (?:the |my )?" + TOGGLES)) != null) {
+            return new Step("toggle", m.group(2), m.group(1).equals("enable") ? "on" : "off", "");
         }
         if ((m = match(p, "(?:turn|switch) (on|off) (?:the |my )?" + TOGGLES)) != null) {
             return new Step("toggle", m.group(2), m.group(1), "");

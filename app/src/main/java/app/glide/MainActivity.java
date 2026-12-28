@@ -57,6 +57,7 @@ public class MainActivity extends Activity {
         key = field(settings, "Gemini or Groq API key", prefs.getString("key", ""));
         key.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
         Ui.add(settings, Ui.button(this, "Save and test key", v -> testKey(), Ui.VIOLET), 8);
+        toggle("Full auto (asks only to pay or delete)", "auto", true);
         toggle("Floating icon", "floating", true);
         toggle("Hands-free: \"Glide\" or \"Jarvis\"", "handsfree", false);
         Ui.add(settings, Ui.button(this, "Voice", v -> chooseVoice(), Ui.FIELD), 16);
