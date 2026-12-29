@@ -230,7 +230,7 @@ public class VoiceService extends Service {
         }
         // Online hearing can pick up speech too quiet to detect here.
         spoke |= !said.isEmpty() || peak > 700;
-        if (spoke && Ai.groq(key) && prefs.getBoolean("online_hearing", true)) {
+        if (spoke && Ai.hasGroq(key) && prefs.getBoolean("online_hearing", true)) {
             glide.status("Understanding...");
             // Make quiet speech louder before sending it.
             float gain = Math.min(20f, 28000f / peak);

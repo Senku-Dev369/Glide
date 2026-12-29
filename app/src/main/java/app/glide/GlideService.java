@@ -764,8 +764,7 @@ public class GlideService extends AccessibilityService {
                 try {
                     a = Ai.next(key, task, screen, apps(), history.substring(Math.max(0, history.length() - 2500)));
                 } catch (java.io.IOException | org.json.JSONException e) {
-                    if (++errors > 2 || String.valueOf(e.getMessage()).contains("limit")
-                            || String.valueOf(e.getMessage()).contains("Key")
+                    if (++errors > 2 || String.valueOf(e.getMessage()).contains("usable")
                             || String.valueOf(e.getMessage()).contains("API key")) throw e;
                     Thread.sleep(2000);
                     continue;

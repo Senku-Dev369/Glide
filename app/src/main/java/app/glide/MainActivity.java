@@ -13,9 +13,13 @@ import android.view.Gravity;
 import android.view.View;
 import android.view.WindowInsets;
 import android.widget.*;
+import java.util.ArrayList;
+import java.util.List;
 
 public class MainActivity extends Activity {
-    private EditText key, task;
+    private EditText task;
+    private LinearLayout slots;
+    private final List<EditText> keys = new ArrayList<>();
     private TextView state, hello;
     private LinearLayout settings;
     private SharedPreferences prefs;
@@ -54,9 +58,14 @@ public class MainActivity extends Activity {
         int inner = Ui.dp(this, 16);
         settings.setPadding(inner, inner, inner, inner);
         settings.setBackground(Ui.round(this, 24, Ui.CARD));
-        key = field(settings, "Gemini or Groq API key", prefs.getString("key", ""));
-        key.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
-        Ui.add(settings, Ui.button(this, "Save and test key", v -> testKey(), Ui.VIOLET), 8);
+        Ui.add(settings, Ui.text(this, "API keys (Groq or Gemini). Glide switches by itself.", 14, Ui.MUTED), 0);
+        slots = column();
+        keys.clear();
+        for (String k : Ai.keys(prefs.getString("key", ""))) addSlot(k);
+        if (keys.isEmpty()) addSlot("");
+        Ui.add(settings, slots, 0);
+        Ui.add(settings, Ui.button(this, "+ Add another key", v -> addSlot(""), Ui.FIELD), 8);
+        Ui.add(settings, Ui.button(this, "Save and test keys", v -> testKey(), Ui.VIOLET), 8);
         toggle("Full auto (asks only to pay or delete)", "auto", true);
         toggle("Floating icon", "floating", true);
         toggle("Hands-free: \"Glide\" or \"Jarvis\"", "handsfree", false);
@@ -168,22 +177,33 @@ public class MainActivity extends Activity {
 
     private void testKey() {
         saveKey();
-        String k = prefs.getString("key", "");
-        state.setText("Testing key...");
+        List<String> all = Ai.keys(prefs.getString("key", ""));
+        if (all.isEmpty()) {
+            toast("Add a key first");
+            return;
+        }
+        state.setText("Testing keys...");
         new Thread(() -> {
-            String result;
-            try {
-                Ai.next(k, "Reply done", "", "", "");
-                result = "Key works (" + Ai.name(k) + ")";
-            } catch (Exception e) {
-                result = e.getMessage();
+            StringBuilder result = new StringBuilder();
+            for (int i = 0; i < all.size(); i++) {
+                String k = all.get(i);
+                result.append("Key ").append(i + 1).append(" (").append(Ai.name(k)).append("): ");
+                try {
+                    Ai.one(k, "Reply with JSON {\"action\":\"done\"}", "test");
+                    result.append("works\n");
+                } catch (Exception e) {
+                    result.append(e.getMessage()).append('\n');
+                }
             }
-            String r = result;
-            runOnUiThread(() -> {
-                state.setText(r);
-                toast(r);
-            });
+            String r = result.toString().trim();
+            runOnUiThread(() -> state.setText(r));
         }).start();
+    }
+
+    private void addSlot(String value) {
+        EditText e = field(slots, "API key " + (keys.size() + 1), value);
+        e.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
+        keys.add(e);
     }
 
     private LinearLayout column() {
@@ -219,7 +239,10 @@ public class MainActivity extends Activity {
     }
 
     private void saveKey() {
-        prefs.edit().putString("key", key.getText().toString().trim()).apply();
+        StringBuilder all = new StringBuilder();
+        for (EditText e : keys) all.append(e.getText().toString().trim()).append('\n');
+        prefs.edit().putString("key", all.toString().trim()).apply();
+        Ai.reset();
     }
 
     private void toast(String s) {

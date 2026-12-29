@@ -13,6 +13,10 @@ import java.net.URLEncoder;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
 
 /** Talks to Gemini or Groq, chosen by the kind of key. */
 final class Ai {
@@ -29,13 +33,66 @@ final class Ai {
             + "write the full content yourself and type it into the right app. "
             + "Never enter passwords or codes. Use done when finished or stuck.";
 
+    /** A key that can't be used right now: over its limit or rejected. */
+    private static final class Unusable extends IOException {
+        final long seconds;
+        Unusable(String message, long seconds) {
+            super(message);
+            this.seconds = seconds;
+        }
+    }
+
+    private interface Call<T> { T run(String key) throws IOException, JSONException, InterruptedException; }
+
+    /** When each resting key may be tried again. */
+    private static final Map<String, Long> resting = new ConcurrentHashMap<>();
+
+    /** The saved keys, one per line. */
+    static List<String> keys(String all) {
+        List<String> out = new ArrayList<>();
+        for (String k : all.split("\\s+")) if (!k.isEmpty() && !out.contains(k)) out.add(k);
+        return out;
+    }
+
+    /** Uses the first key that works and moves to the next one by itself. */
+    private static <T> T rotate(List<String> keys, Call<T> call)
+            throws IOException, JSONException, InterruptedException {
+        if (keys.isEmpty()) throw new IOException("Add your API key in Glide first");
+        for (int round = 0; ; round++) {
+            for (String key : keys) {
+                Long until = resting.get(key);
+                if (until != null && until > System.currentTimeMillis()) continue;
+                try {
+                    return call.run(key);
+                } catch (Unusable e) {
+                    resting.put(key, System.currentTimeMillis() + e.seconds * 1000);
+                }
+            }
+            // All keys are resting. Wait if one is back soon.
+            long soonest = Long.MAX_VALUE;
+            for (String key : keys) soonest = Math.min(soonest, resting.getOrDefault(key, 0L));
+            long wait = soonest - System.currentTimeMillis();
+            if (round >= 2 || wait > 90_000) {
+                throw new IOException("No API key is usable: all hit their limit or were rejected.");
+            }
+            if (wait > 0) Thread.sleep(wait + 500);
+        }
+    }
+
+    /** Forget which keys were resting, for example after editing them. */
+    static void reset() { resting.clear(); }
+
+    static boolean hasGroq(String all) {
+        for (String k : keys(all)) if (groq(k)) return true;
+        return false;
+    }
+
     static boolean groq(String key) { return key.startsWith("gsk_"); }
 
     static String name(String key) { return groq(key) ? "Groq" : "Gemini"; }
 
     static JSONObject next(String key, String task, String screen, String apps, String history)
             throws IOException, JSONException, InterruptedException {
-        if (key.isEmpty()) throw new IOException("Add your API key in Glide first");
         String prompt = "TASK: " + task + "\n\nAPPS: " + apps + "\n\nDONE SO FAR:\n" + history
                 + "\nSCREEN:\n" + screen;
         return json(key, RULES, prompt);
@@ -55,7 +112,13 @@ final class Ai {
         return json(key, UNDERSTAND, "COMMAND: " + said + "\n\nINSTALLED APPS: " + apps);
     }
 
-    private static JSONObject json(String key, String rules, String prompt)
+    private static JSONObject json(String keys, String rules, String prompt)
+            throws IOException, JSONException, InterruptedException {
+        return rotate(keys(keys), key -> one(key, rules, prompt));
+    }
+
+    /** One request with one key. */
+    static JSONObject one(String key, String rules, String prompt)
             throws IOException, JSONException, InterruptedException {
         String reply;
         if (groq(key)) {
@@ -95,41 +158,42 @@ final class Ai {
     static String search(String key, String query) throws Exception {
         String ask = "Search the web and give the most useful, current facts about: " + query
                 + ". Reply in plain text, under 90 words, no markdown, links or citation marks.";
-        if (!key.isEmpty()) {
+        if (!keys(key).isEmpty()) {
             try {
-                String text;
-                if (groq(key)) {
-                    JSONObject body = new JSONObject()
-                            .put("model", "openai/gpt-oss-20b")
-                            .put("reasoning_effort", "low")
-                            .put("tool_choice", "required")
-                            .put("tools", new JSONArray().put(new JSONObject().put("type", "browser_search")))
-                            .put("messages", new JSONArray()
-                                    .put(new JSONObject().put("role", "user").put("content", ask)));
-                    text = new JSONObject(post("https://api.groq.com/openai/v1/chat/completions",
-                            "Authorization", "Bearer " + key, "application/json",
-                            body.toString().getBytes(StandardCharsets.UTF_8)))
-                            .getJSONArray("choices").getJSONObject(0).getJSONObject("message").getString("content");
-                } else {
-                    JSONObject body = new JSONObject()
-                            .put("contents", new JSONArray().put(content(ask).put("role", "user")))
-                            .put("tools", new JSONArray().put(new JSONObject().put("google_search", new JSONObject())));
-                    JSONArray parts = new JSONObject(post(
-                            "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent",
-                            "x-goog-api-key", key, "application/json",
-                            body.toString().getBytes(StandardCharsets.UTF_8)))
-                            .getJSONArray("candidates").getJSONObject(0).getJSONObject("content").getJSONArray("parts");
-                    StringBuilder all = new StringBuilder();
-                    for (int i = 0; i < parts.length(); i++) all.append(parts.getJSONObject(i).optString("text"));
-                    text = all.toString();
-                }
-                text = text.replaceAll("\u3010[^\u3011]*\u3011", "").replace("*", "").trim();
+                String text = rotate(keys(key), k -> web(k, ask))
+                        .replaceAll("\u3010[^\u3011]*\u3011", "").replace("*", "").trim();
                 if (!text.isEmpty()) return text;
             } catch (IOException | JSONException e) {
                 // fall through to Wikipedia
             }
         }
         return wikipedia(query);
+    }
+
+    private static String web(String key, String ask) throws IOException, JSONException, InterruptedException {
+        if (groq(key)) {
+            JSONObject body = new JSONObject()
+                    .put("model", "openai/gpt-oss-20b")
+                    .put("reasoning_effort", "low")
+                    .put("tool_choice", "required")
+                    .put("tools", new JSONArray().put(new JSONObject().put("type", "browser_search")))
+                    .put("messages", new JSONArray()
+                            .put(new JSONObject().put("role", "user").put("content", ask)));
+            return new JSONObject(post("https://api.groq.com/openai/v1/chat/completions",
+                    "Authorization", "Bearer " + key, "application/json",
+                    body.toString().getBytes(StandardCharsets.UTF_8)))
+                    .getJSONArray("choices").getJSONObject(0).getJSONObject("message").getString("content");
+        }
+        JSONObject body = new JSONObject()
+                .put("contents", new JSONArray().put(content(ask).put("role", "user")))
+                .put("tools", new JSONArray().put(new JSONObject().put("google_search", new JSONObject())));
+        JSONArray parts = new JSONObject(post(
+                "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent",
+                "x-goog-api-key", key, "application/json", body.toString().getBytes(StandardCharsets.UTF_8)))
+                .getJSONArray("candidates").getJSONObject(0).getJSONObject("content").getJSONArray("parts");
+        StringBuilder all = new StringBuilder();
+        for (int i = 0; i < parts.length(); i++) all.append(parts.getJSONObject(i).optString("text"));
+        return all.toString();
     }
 
     private static String wikipedia(String query) throws IOException, JSONException {
@@ -168,9 +232,12 @@ final class Ai {
         for (int i = 0; i < length; i++) wav.putShort(audio[i]);
         out.write(wav.array());
         write(out, "\r\n--" + boundary + "--\r\n");
-        return new JSONObject(post("https://api.groq.com/openai/v1/audio/transcriptions",
-                "Authorization", "Bearer " + key, "multipart/form-data; boundary=" + boundary,
-                out.toByteArray())).getString("text").trim();
+        List<String> groqKeys = keys(key);
+        groqKeys.removeIf(k -> !groq(k));
+        byte[] body = out.toByteArray();
+        return rotate(groqKeys, k -> new JSONObject(post("https://api.groq.com/openai/v1/audio/transcriptions",
+                "Authorization", "Bearer " + k, "multipart/form-data; boundary=" + boundary,
+                body)).getString("text").trim());
     }
 
     private static void write(ByteArrayOutputStream out, String s) throws IOException {
@@ -179,37 +246,30 @@ final class Ai {
 
     private static String post(String url, String header, String value, String type, byte[] body)
             throws IOException, InterruptedException {
-        for (int attempt = 0; ; attempt++) {
-            // Free plans limit requests per minute, so long tasks need to wait.
-            HttpURLConnection c = (HttpURLConnection) new URL(url).openConnection();
-            c.setConnectTimeout(20000);
-            c.setReadTimeout(60000);
-            c.setRequestMethod("POST");
-            c.setDoOutput(true);
-            c.setRequestProperty("Content-Type", type);
-            c.setRequestProperty("User-Agent", "Glide/1.0");
-            c.setRequestProperty(header, value);
-            try (OutputStream out = c.getOutputStream()) {
-                out.write(body);
-            }
-            int code = c.getResponseCode();
-            if (code == 200) {
-                try (InputStream in = c.getInputStream()) {
-                    return new String(in.readAllBytes(), StandardCharsets.UTF_8);
-                }
-            }
-            if (code == 429 && attempt < 4) {
-                int seconds = c.getHeaderFieldInt("retry-after", 15);
-                if (seconds > 90) throw new IOException("Daily free limit reached. Try again later.");
-                Thread.sleep(seconds * 1000L);
-                continue;
-            }
-            if (code == 429) throw new IOException("Free limit reached. Try again later.");
-            if (code == 400 || code == 401 || code == 403) {
-                throw new IOException("Key or request rejected (" + code + "). Check your API key.");
-            }
-            throw new IOException("AI request failed (" + code + ")");
+        HttpURLConnection c = (HttpURLConnection) new URL(url).openConnection();
+        c.setConnectTimeout(20000);
+        c.setReadTimeout(60000);
+        c.setRequestMethod("POST");
+        c.setDoOutput(true);
+        c.setRequestProperty("Content-Type", type);
+        c.setRequestProperty("User-Agent", "Glide/1.0");
+        c.setRequestProperty(header, value);
+        try (OutputStream out = c.getOutputStream()) {
+            out.write(body);
         }
+        int code = c.getResponseCode();
+        if (code == 200) {
+            try (InputStream in = c.getInputStream()) {
+                return new String(in.readAllBytes(), StandardCharsets.UTF_8);
+            }
+        }
+        if (code == 429) {
+            throw new Unusable("Free limit reached", Math.max(1, c.getHeaderFieldInt("retry-after", 60)));
+        }
+        if (code == 400 || code == 401 || code == 403) {
+            throw new Unusable("Key or request rejected (" + code + ")", 60 * 10);
+        }
+        throw new IOException("AI request failed (" + code + ")");
     }
 
     private static JSONObject content(String text) throws JSONException {
