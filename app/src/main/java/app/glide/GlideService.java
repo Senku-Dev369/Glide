@@ -103,12 +103,58 @@ public class GlideService extends AccessibilityService {
             mode(Bubble.WORKING);
             cursor = new Cursor(this);
             Thread t = new Thread(() -> {
-                if (steps != null) offline(steps, task);
-                else loop(key, task);
+                if (key.isEmpty() || simple(steps)) {
+                    if (steps != null) offline(steps, task);
+                    else loop(key, task);
+                } else think(key, task, steps);
             });
             worker = t;
             t.start();
         });
+    }
+
+    /** Short, unmistakable commands run at once and use no AI request. */
+    private static boolean simple(List<Commands.Step> steps) {
+        if (steps == null) return false;
+        for (Commands.Step s : steps) {
+            if (!s.verb.equals("message") && s.arg.split(" ").length > 4) return false;
+        }
+        return true;
+    }
+
+    /** Works out what was meant, then does it. */
+    private void think(String key, String said, List<Commands.Step> guess) {
+        String task = said, plan = "";
+        try {
+            say("Thinking about \"" + said + "\"...");
+            JSONObject u = Ai.understand(key, said, apps());
+            if (!active()) return;
+            String answer = u.optString("answer").trim();
+            if (!answer.isEmpty()) {
+                speak(answer, false);
+                ui.post(() -> {
+                    if (status != null) status.setText(answer);
+                });
+                Thread.sleep(Math.min(20000, 3000 + answer.length() * 60L));
+                finish("Done");
+                return;
+            }
+            task = u.optString("task", said).trim();
+            if (task.isEmpty()) task = said;
+            plan = u.optString("plan");
+            say("I understood: " + task);
+            Thread.sleep(900);
+        } catch (InterruptedException e) {
+            return;
+        } catch (Exception e) {
+            // Thinking failed: carry on with the words as heard.
+            say("Carrying on: " + e.getMessage());
+        }
+        if (!active()) return;
+        List<Commands.Step> steps = Commands.parse(task);
+        if (steps == null && task.equals(said)) steps = guess;
+        if (steps != null) offline(steps, task);
+        else loop(key, plan.isEmpty() ? task : task + "\nPLAN: " + plan);
     }
 
     private void offline(List<Commands.Step> steps, String task) {

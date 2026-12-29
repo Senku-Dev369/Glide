@@ -38,6 +38,25 @@ final class Ai {
         if (key.isEmpty()) throw new IOException("Add your API key in Glide first");
         String prompt = "TASK: " + task + "\n\nAPPS: " + apps + "\n\nDONE SO FAR:\n" + history
                 + "\nSCREEN:\n" + screen;
+        return json(key, RULES, prompt);
+    }
+
+    private static final String UNDERSTAND = "You work out what a phone user really wants before an assistant acts. "
+            + "The command may be misheard speech, broken English or Nepali. Reply with only JSON: "
+            + "{\"task\":the command rewritten as clear short English,\"plan\":the steps to do it on an Android phone,"
+            + "\"answer\":a short spoken reply ONLY if this is chat or a question that needs no phone action, "
+            + "otherwise empty}. When possible word the task like: open APP and search X; "
+            + "send a message to NAME on APP saying TEXT; turn on wifi; turn off flashlight; find X. "
+            + "Keep names and message text exactly as said. Never add actions the user didn't ask for. "
+            + "Questions about current facts are not chat: word them as find X.";
+
+    static JSONObject understand(String key, String said, String apps)
+            throws IOException, JSONException, InterruptedException {
+        return json(key, UNDERSTAND, "COMMAND: " + said + "\n\nINSTALLED APPS: " + apps);
+    }
+
+    private static JSONObject json(String key, String rules, String prompt)
+            throws IOException, JSONException, InterruptedException {
         String reply;
         if (groq(key)) {
             JSONObject body = new JSONObject()
@@ -45,7 +64,7 @@ final class Ai {
                     .put("reasoning_effort", "medium")
                     .put("response_format", new JSONObject().put("type", "json_object"))
                     .put("messages", new JSONArray()
-                            .put(new JSONObject().put("role", "system").put("content", RULES))
+                            .put(new JSONObject().put("role", "system").put("content", rules))
                             .put(new JSONObject().put("role", "user").put("content", prompt)));
             reply = new JSONObject(post("https://api.groq.com/openai/v1/chat/completions",
                     "Authorization", "Bearer " + key, "application/json",
@@ -53,7 +72,7 @@ final class Ai {
                     .getJSONArray("choices").getJSONObject(0).getJSONObject("message").getString("content");
         } else {
             JSONObject body = new JSONObject()
-                    .put("systemInstruction", content(RULES))
+                    .put("systemInstruction", content(rules))
                     .put("contents", new JSONArray().put(content(prompt).put("role", "user")))
                     .put("generationConfig", new JSONObject().put("responseMimeType", "application/json"));
             byte[] bytes = body.toString().getBytes(StandardCharsets.UTF_8);
